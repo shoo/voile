@@ -2,6 +2,7 @@
 *.html
 *.bat
 *.sh
+*.ps1
 *.json
 *.lib
 *.exe
@@ -10,6 +11,8 @@
 *.pdb
 *.lst
 *.a
+*.txt
+*.zip
 !.gendoc
 !.github
 *-test-*

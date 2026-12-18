@@ -189,10 +189,12 @@ jobs:
         uses: dlang-community/setup-dlang@v2
         with:
           compiler: ldc-latest
-      - name: Install gcc-multilib
+      # std.net.curlは実行時にlibcurlを読み込むため、x86のテストには32bit版が必要
+      - name: Install gcc-multilib and 32bit libcurl
         run: |
+          sudo dpkg --add-architecture i386
           sudo apt update
-          sudo apt install -y gcc-multilib
+          sudo apt install -y gcc-multilib libcurl4t64:i386
       - name: Run unit tests
         run: rdmd ./ci/runner.d -a=x86 --mode=unit-test
       - name: Build tests
