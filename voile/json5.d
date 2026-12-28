@@ -1614,6 +1614,17 @@ public:
 		if (src[index] == '+' || src[index] == '-')
 			index++;
 		
+		// NaN・Infinity解析
+		const isNaNLiteral = src[index .. $].startsWith("NaN");
+		if (isNaNLiteral || src[index .. $].startsWith("Infinity"))
+		{
+			const absValue = isNaNLiteral ? double.nan : double.infinity;
+			auto val = JsonValue.JsonFloatingPoint(isNegative ? -absValue : absValue);
+			val.positiveSign = src[originalIndex] == '+';
+			dst._assignInst(val);
+			return index + (isNaNLiteral ? "NaN".length : "Infinity".length);
+		}
+		
 		// 16進数解析
 		if (index + 1 < src.length && src[index] == '0' && (src[index + 1] == 'x' || src[index + 1] == 'X'))
 		{
@@ -1622,7 +1633,7 @@ public:
 			size_t start_index = index;
 			while (index < src.length && isHexDigit(src[index]))
 				index++;
-			assert(index != start_index, "Invalid value: No hex digits found.");
+			enforce(index != start_index, "Invalid value: No hex digits found.");
 			
 			auto hex_str = src[start_index .. index];
 			enforce(hex_str.length <= 16, "Hex number too large");
@@ -1708,7 +1719,7 @@ public:
 			}
 		}
 		
-		assert(index != start_index, "Invalid value: No digits found at all");
+		enforce(index != start_index, "Invalid value: No digits found at all");
 		
 		auto num_str = src[start_index .. index];
 		if (hasDecimal || hasExponent)
@@ -2851,6 +2862,28 @@ public:
 	private void _putPrettyStringJsonFloatingPointImpl(OutputRange)(ref OutputRange dst,
 		ref const(JsonValue.JsonFloatingPoint) fpVal) const
 	{
+		import std.math: isNaN, isInfinity;
+		
+		// formatの出力する nan や inf はJSON5として無効なため、書式指定によらずリテラルを出力する
+		if (isNaN(fpVal.value))
+		{
+			// NaNの負号は数値として意味を持たず、演算結果に付くこともあるため出力しない
+			put(dst, fpVal.positiveSign ? "+NaN" : "NaN");
+			return;
+		}
+		if (isInfinity(fpVal.value))
+		{
+			if (fpVal.value < 0)
+			{
+				put(dst, "-Infinity");
+			}
+			else
+			{
+				put(dst, fpVal.positiveSign ? "+Infinity" : "Infinity");
+			}
+			return;
+		}
+		
 		char[64] buf;
 		if (fpVal.withExponent)
 		{
@@ -4514,6 +4547,104 @@ T deserializeFromJsonString(T)(in char[] src) @safe
 	auto app = appender!(char[])();
 	builder.toPrettyString(app, jv, "", "");
 	assert(builder.deserialize!Data(builder.parse(app.data)) == Data(-1, -1.5, [-2, -16, 3, 4]));
+}
+
+// NaN・Infinityの解析
+@safe unittest
+{
+	import std.math: isNaN;
+	Json5Builder builder;
+	
+	void check(in char[] literal, double expected, bool positiveSign)
+	{
+		void checkValue(Json5Value jv)
+		{
+			assert(jv.type == Json5Type.floating);
+			assert(isNaN(expected) ? isNaN(jv.get!double) : jv.get!double == expected);
+			assert(jv.asFloatingPoint.positiveSign == positiveSign);
+		}
+		// ルート、オブジェクト、配列で解析処理が分かれているため、それぞれ確認する
+		checkValue(builder.parse(literal));
+		checkValue(builder.parse("{a: " ~ literal ~ ", b: 1}").asObject["a"]);
+		checkValue(builder.parse("[1, " ~ literal ~ "/* comment */]").asArray[1]);
+	}
+	check("NaN", double.nan, false);
+	check("+NaN", double.nan, true);
+	check("-NaN", double.nan, false);
+	check("Infinity", double.infinity, false);
+	check("+Infinity", double.infinity, true);
+	check("-Infinity", -double.infinity, false);
+}
+
+// 不正な数値の解析
+@safe unittest
+{
+	Json5Builder builder;
+	
+	foreach (str; ["- 1", "-", "+", "I", "N", "Inf", "Nope", "nan", "-infinity", "0x", "-0x", "0xg"])
+	{
+		assertThrown!Exception(builder.parse(str));
+		assertThrown!Exception(builder.parse("{a: " ~ str ~ "}"));
+		assertThrown!Exception(builder.parse("[" ~ str ~ "]"));
+	}
+	assertThrown!Exception(builder.parse("[NaNx]"));
+	assertThrown!Exception(builder.parse("[Infinityx]"));
+}
+
+// NaN・Infinityの文字列化
+@safe unittest
+{
+	Json5Builder builder;
+	
+	void check(double value, string expected, string expectedWithSign)
+	{
+		string toStr(Json5FloatingPoint fpVal)
+		{
+			auto app = appender!string();
+			builder._putPrettyStringJsonFloatingPointImpl(app, fpVal);
+			return app.data;
+		}
+		Json5FloatingPoint fpVal;
+		fpVal.value = value;
+		assert(toStr(fpVal) == expected);
+		fpVal.precision = 2;
+		assert(toStr(fpVal) == expected);
+		fpVal.withExponent = true;
+		assert(toStr(fpVal) == expected);
+		fpVal.positiveSign = true;
+		assert(toStr(fpVal) == expectedWithSign);
+	}
+	check(double.nan, "NaN", "+NaN");
+	check(-double.nan, "NaN", "+NaN");
+	check(double.infinity, "Infinity", "+Infinity");
+	check(-double.infinity, "-Infinity", "-Infinity");
+}
+
+// NaN・Infinityの変換と再解析
+@safe unittest
+{
+	import std.math: isNaN;
+	static struct Data
+	{
+		double a;
+		double[] b;
+	}
+	Json5Builder builder;
+	
+	auto jv = builder.parse(`{a: NaN, b: [Infinity, -Infinity, +Infinity]}`);
+	assert(isNaN(jv.toStdJson()["a"].floating));
+	assert(jv.toStdJson()["b"][1].floating == -double.infinity);
+	
+	void check(in Data dat)
+	{
+		assert(isNaN(dat.a));
+		assert(dat.b == [double.infinity, -double.infinity, double.infinity]);
+	}
+	check(builder.deserialize!Data(jv));
+	
+	auto app = appender!(char[])();
+	builder.toPrettyString(app, jv, "", "");
+	check(builder.deserialize!Data(builder.parse(app.data)));
 }
 
 @system unittest
