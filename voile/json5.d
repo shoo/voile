@@ -1610,6 +1610,7 @@ public:
 		assert(index < src.length, "Empty source string");
 		
 		// Handle sign
+		const isNegative = src[index] == '-';
 		if (src[index] == '+' || src[index] == '-')
 			index++;
 		
@@ -1627,7 +1628,15 @@ public:
 			enforce(hex_str.length <= 16, "Hex number too large");
 			
 			auto hex_value = std.conv.parse!ulong(hex_str, 16);
-			if (hex_value <= long.max)
+			if (isNegative)
+			{
+				// long.minの絶対値はlongで表せないため、符号なしのまま範囲を検査して反転する
+				enforce(hex_value <= 0x8000_0000_0000_0000UL, "Invalid value: Negative number too large");
+				auto hexVal = JsonValue.JsonInteger(cast(long)(0 - hex_value));
+				hexVal.hex = true;
+				dst._assignInst(hexVal);
+			}
+			else if (hex_value <= long.max)
 			{
 				auto hexVal = JsonValue.JsonInteger(cast(long)hex_value);
 				hexVal.hex = true;
@@ -1704,7 +1713,8 @@ public:
 		auto num_str = src[start_index .. index];
 		if (hasDecimal || hasExponent)
 		{
-			auto val = JsonValue.JsonFloatingPoint(std.conv.parse!double(num_str));
+			const fpValue = std.conv.parse!double(num_str);
+			auto val = JsonValue.JsonFloatingPoint(isNegative ? -fpValue : fpValue);
 			val.leadingDecimalPoint = leadingDecimal;
 			val.tailingDecimalPoint = trailingDecimal;
 			val.withExponent = hasExponent;
@@ -1714,10 +1724,12 @@ public:
 		}
 		else
 		{
-			if (src[originalIndex] == '-')
+			if (isNegative)
 			{
 				enforce(num_str.length <= 19, "Invalid value: Negative number too large");
-				dst._assignInst(JsonValue.JsonInteger(std.conv.parse!long(num_str)));
+				// long.minの絶対値はlongで表せないため、符号を含めて変換する
+				auto signedStr = src[originalIndex .. index];
+				dst._assignInst(JsonValue.JsonInteger(std.conv.parse!long(signedStr)));
 			}
 			else
 			{
@@ -4431,6 +4443,77 @@ T deserializeFromJsonString(T)(in char[] src) @safe
 	assert(jv.getValue!Json5Array("andIn")[0].get!string == "arrays");
 	assert(jv.getValue!Json5Array("andIn").tailingComma);
 	assert(jv.getValue!string("backwardsCompatible") == "with JSON");
+}
+
+// 負の数の解析
+@safe unittest
+{
+	import std.math: signbit;
+	Json5Builder builder;
+	
+	// 10進整数
+	auto jv = builder.parse("-1");
+	assert(jv.type == Json5Type.integer);
+	assert(jv.get!int == -1);
+	assert(!jv.asInteger.positiveSign);
+	assert(!jv.asInteger.hex);
+	jv = builder.parse("-0");
+	assert(jv.type == Json5Type.integer);
+	assert(jv.get!int == 0);
+	jv = builder.parse("-9223372036854775808");
+	assert(jv.type == Json5Type.integer);
+	assert(jv.get!long == long.min);
+	assertThrown!Exception(builder.parse("-9223372036854775809"));
+	assertThrown!Exception(builder.parse("-10000000000000000000"));
+	
+	// 16進数
+	jv = builder.parse("-0x10");
+	assert(jv.type == Json5Type.integer);
+	assert(jv.get!int == -16);
+	assert(jv.asInteger.hex);
+	assert(!jv.asInteger.positiveSign);
+	jv = builder.parse("-0x8000000000000000");
+	assert(jv.type == Json5Type.integer);
+	assert(jv.get!long == long.min);
+	assertThrown!Exception(builder.parse("-0x8000000000000001"));
+	
+	// 浮動小数点数
+	jv = builder.parse("-1.5");
+	assert(jv.type == Json5Type.floating);
+	assert(jv.get!double == -1.5);
+	assert(jv.asFloatingPoint.precision == 1);
+	assert(!jv.asFloatingPoint.positiveSign);
+	jv = builder.parse("-.5");
+	assert(jv.get!double == -0.5);
+	assert(jv.asFloatingPoint.leadingDecimalPoint);
+	jv = builder.parse("-1.5e3");
+	assert(jv.get!double == -1500.0);
+	assert(jv.asFloatingPoint.withExponent);
+	jv = builder.parse("-0.0");
+	assert(jv.get!double == 0.0);
+	assert(signbit(jv.asFloatingPoint.value) == 1);
+}
+
+// 負の数の変換と再解析
+@safe unittest
+{
+	static struct Data
+	{
+		int count;
+		double rate;
+		long[] values;
+	}
+	Json5Builder builder;
+	
+	auto jv = builder.parse(`{count: -1, rate: -1.5, values: [-2, -0x10, 3, +4]}`);
+	assert(jv.toStdJson()["count"].integer == -1);
+	assert(jv.toStdJson()["rate"].floating == -1.5);
+	assert(jv.toStdJson()["values"][1].integer == -16);
+	assert(deserializeFromJson!Data(jv) == Data(-1, -1.5, [-2, -16, 3, 4]));
+	
+	auto app = appender!(char[])();
+	builder.toPrettyString(app, jv, "", "");
+	assert(builder.deserialize!Data(builder.parse(app.data)) == Data(-1, -1.5, [-2, -16, 3, 4]));
 }
 
 @system unittest
