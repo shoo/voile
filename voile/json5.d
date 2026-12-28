@@ -1353,6 +1353,26 @@ public:
 	alias JsonArray = JsonValue.JsonArray;
 	
 	//##########################################################################
+	//##### MARK: - - Builder Options
+	//##########################################################################
+	
+	/***************************************************************************
+	 * JSON5として不正な入力をエラーにするかどうか
+	 * 
+	 * `false`(既定)の場合は、不正な入力でも読める範囲をなるべく読む。
+	 * `true` の場合は、`parse` が次のような入力で例外を投げる。
+	 * - 値がない、または値の後ろに空白とコメント以外がある
+	 * - オブジェクト、配列、文字列、ブロックコメントが閉じていない
+	 * - 数値の小数点が2つ以上ある、または先頭に余分な `0` がある
+	 * - 文字列にエスケープしていない改行や、JSON5で禁止されたエスケープがある
+	 * - 引用符のないキーが数字で始まる
+	 * - ブロックコメントが入れ子になっている
+	 * 
+	 * キーの重複はJSON5の文法で禁止されていないため、エラーにしない。
+	 */
+	bool strict = false;
+	
+	//##########################################################################
 	//##### MARK: - - Builder Factory
 	//##########################################################################
 	
@@ -1479,12 +1499,26 @@ public:
 		}
 	}
 	
+	// strictの場合に、JSON5で禁止されたエスケープを検査する。srcはバックスラッシュの次の文字から始まる
+	private void enforceEscape(in char[] src) const @safe
+	{
+		import std.ascii: isDigit, isHexDigit;
+		if (!strict)
+			return;
+		enforce(src[0] < '1' || src[0] > '9', "Invalid escape sequence: Digits are not allowed");
+		enforce(src[0] != '0' || src.length < 2 || !isDigit(src[1]),
+			"Invalid escape sequence: Octal escapes are not allowed");
+		enforce(src[0] != 'x' || (src.length > 2 && isHexDigit(src[1]) && isHexDigit(src[2])),
+			"Invalid escape sequence: Two hex digits are required after `\\x`");
+	}
+	
 	private size_t parseStringImpl(ref JsonValue.JsonString dst, in char[] src,
 		ref size_t line, ref size_t col) @safe
 	{
 		// JSON5 double-quoted string parser
 		assert(src.length > 0 && src[0] == '"', "Invalid source string");
 		size_t i = 1;
+		bool closed = false;
 		auto str = allocStr();
 		
 		while (i < src.length)
@@ -1493,12 +1527,14 @@ public:
 			if (c == '"')
 			{
 				i++;
+				closed = true;
 				break;
 			}
 			else if (c == '\\')
 			{
 				i++;
 				enforce(i < src.length, "Unexpected end after escape");
+				enforceEscape(src[i .. $]);
 				c = src[i];
 				switch (c)
 				{
@@ -1531,6 +1567,7 @@ public:
 			}
 			else if (c == '\n' || c == '\r')
 			{
+				enforce(!strict, "Unescaped line break in string");
 				if (c == '\r' && i + 1 < src.length && src[i+1] == '\n')
 					i++;
 				str ~= '\n';
@@ -1541,6 +1578,7 @@ public:
 			}
 			i++;
 		}
+		enforce(!strict || closed, "Unterminated string");
 		advancePosition(src[0 .. i], line, col);
 		dst = JsonValue.JsonString(str, false);
 		return i;
@@ -1552,6 +1590,7 @@ public:
 		// JSON5 single-quoted string parser
 		assert(src.length > 0 && src[0] == '\'', "Invalid source string");
 		size_t i = 1;
+		bool closed = false;
 		auto str = allocStr();
 		
 		while (i < src.length)
@@ -1560,12 +1599,14 @@ public:
 			if (c == '\'')
 			{
 				i++;
+				closed = true;
 				break;
 			}
 			else if (c == '\\')
 			{
 				i++;
 				enforce(i < src.length, "Unexpected end after escape");
+				enforceEscape(src[i .. $]);
 				c = src[i];
 				switch (c)
 				{
@@ -1597,6 +1638,7 @@ public:
 			}
 			else if (c == '\n' || c == '\r')
 			{
+				enforce(!strict, "Unescaped line break in string");
 				if (c == '\r' && i + 1 < src.length && src[i+1] == '\n')
 					i++;
 				str ~= '\n';
@@ -1607,6 +1649,7 @@ public:
 			}
 			i++;
 		}
+		enforce(!strict || closed, "Unterminated string");
 		advancePosition(src[0 .. i], line, col);
 		dst = JsonValue.JsonString(str, true);
 		return i;
@@ -1696,6 +1739,7 @@ public:
 			else if (src[index] == '.')
 			{
 				enforce(!hasExponent, "Invalid value: Multiple decimal points.");
+				enforce(!strict || !hasDecimal, "Invalid value: Multiple decimal points.");
 				hasDecimal = true;
 				decimal_pos = index;
 				index++;
@@ -1736,6 +1780,8 @@ public:
 		enforce(index != start_index, "Invalid value: No digits found at all");
 		
 		auto num_str = src[start_index .. index];
+		enforce(!strict || num_str.length < 2 || num_str[0] != '0' || !isDigit(num_str[1]),
+			"Invalid value: Leading zeros are not allowed.");
 		if (hasDecimal || hasExponent)
 		{
 			const fpValue = std.conv.parse!double(num_str);
@@ -1805,6 +1851,7 @@ public:
 		assert(src.length >= 2 && src[0] == '/' && src[1] == '*', "Invalid block comment");
 		
 		size_t index = 2;
+		bool closed = false;
 		auto commentLines = allocAry!String;
 		auto currentLine = allocStr();
 		
@@ -1815,9 +1862,10 @@ public:
 			if (c == '*' && index + 1 < src.length && src[index + 1] == '/')
 			{
 				index += 2;
+				closed = true;
 				break;
 			}
-			else if (c == '/' && index + 1 < src.length && src[index + 1] == '*')
+			else if (!strict && c == '/' && index + 1 < src.length && src[index + 1] == '*')
 			{
 				// Nested block comment
 				JsonValue.BlockComment nested;
@@ -1852,6 +1900,7 @@ public:
 			}
 			index++;
 		}
+		enforce(!strict || closed, "Unterminated block comment");
 		commentLines ~= currentLine;
 		advancePosition(src[0 .. index], line, col);
 		dst.value = commentLines;
@@ -1984,6 +2033,7 @@ public:
 				col++;
 			}
 			enforce(index > start, "Invalid object key");
+			enforce(!strict || src[start] < '0' || src[start] > '9', "Invalid object key: Starts with a digit");
 			auto keyStr = allocStr();
 			keyStr ~= src[start .. index];
 			dstKey = JsonValue.JsonKey(keyStr, QuotedStyle.unquoted);
@@ -2229,6 +2279,8 @@ public:
 				}
 			}
 		}
+		enforce(!strict,
+			format("Unterminated object at index %d (line = %d, column = %d)", offset + index, line, col));
 		return index;
 	}
 	
@@ -2476,11 +2528,21 @@ public:
 			}
 		}
 		
+		enforce(!strict,
+			format("Unterminated array at index %d (line = %d, column = %d)", offset + index, line, col));
 		return index;
 	}
 	
 	/***************************************************************************
-	 * Parse JSON string
+	 * JSON5のテキストを解析する
+	 * 
+	 * 既定では、不正な入力でも読める範囲をなるべく読む。不正な入力をエラーにする場合は `strict` を指定する。
+	 * Params:
+	 *      src = JSON5のテキスト
+	 * Returns:
+	 *      解析した値。`strict` が `false` で値を読み取れない場合は、未定義値を返すことがある。
+	 * Throws:
+	 *      読み進められない入力の場合は `Exception` を投げる。
 	 */
 	JsonValue parse(in char[] src) @safe
 	{
@@ -2503,6 +2565,9 @@ public:
 		
 		while (index < src.length)
 		{
+			enforce(!strict || ret.type == JsonValue.Type.undefined
+				|| src[index].among(' ', '\t', '\v', '\f', '\n', '\r', '/'),
+				format("Unexpected token after value at index %d (line = %d, column = %d)", index, line, col));
 			switch (src[index])
 			{
 			case '{':
@@ -2618,11 +2683,28 @@ public:
 				// This part needs more robust parsing logic for different value types.
 				// For now, we'll just advance the index if it's not a recognized start character.
 				// A full parser would need to look ahead to identify numbers, booleans, null, etc.
+				enforce(!strict, format("Unexpected token at index %d (line = %d, column = %d)", index, line, col));
 				index++;
 				col++;
 			}
 		}
+		enforce(!strict || ret.type != JsonValue.Type.undefined,
+			format("No value found at index %d (line = %d, column = %d)", index, line, col));
 		return ret;
+	}
+	
+	/// strictな解析
+	@safe unittest
+	{
+		import std.math: isClose;
+		Json5Builder builder;
+		// 既定では、読める範囲をなるべく読む
+		assert(builder.parse("1.2.3").get!double.isClose(1.2));
+		
+		// strictを指定すると、不正な入力で例外を投げる
+		builder.strict = true;
+		assert(builder.parse("{a: 1.2, /* comment */ b: [1, 2,],}").getValue!double("a").isClose(1.2));
+		assertThrown(builder.parse("1.2.3"));
 	}
 	
 	//##########################################################################
@@ -4018,48 +4100,54 @@ alias Json5Options       = Json5Builder.JsonPrettyPrintOptions;
 
 private __gshared Json5Builder g_defaultBuilder;
 
+// 初期化後に変更しないため、複数のスレッドから同時に参照しても競合しない
+private ref Json5Builder defaultBuilder() @trusted nothrow @nogc
+{
+	return g_defaultBuilder;
+}
+
 ///
 Json5Value makeJson(T)(in T val) @safe
 {
-	return g_defaultBuilder.make(val);
+	return defaultBuilder.make(val);
 }
 ///
 Json5Value parseJson(in char[] str) @safe
 {
-	return g_defaultBuilder.parse(str);
+	return defaultBuilder.parse(str);
 }
 ///
 Json5Value serializeToJson(T)(in T src) @safe
 {
-	return g_defaultBuilder.serialize(src);
+	return defaultBuilder.serialize(src);
 }
 ///
 string serializeToJsonString(T)(in T src, in char[] indent = "\t", in char[] newline = "\n",
 		Json5Options options = Json5Options.none) @safe
 {
 	auto app = appender!string;
-	g_defaultBuilder.toPrettyString(app, g_defaultBuilder.serialize(src), indent, newline, options);
+	defaultBuilder.toPrettyString(app, defaultBuilder.serialize(src), indent, newline, options);
 	return app.data;
 }
 ///
 bool deserializeFromJson(T)(in Json5Value src, ref T dst) @safe
 {
-	return g_defaultBuilder.deserialize(src, dst);
+	return defaultBuilder.deserialize(src, dst);
 }
 /// ditto
 T deserializeFromJson(T)(in Json5Value src) @safe
 {
-	return g_defaultBuilder.deserialize!T(src);
+	return defaultBuilder.deserialize!T(src);
 }
 /// ditto
 bool deserializeFromJsonString(T)(in char[] src, ref T dst) @safe
 {
-	return deserializeFromJson(g_defaultBuilder.parse(src), dst);
+	return deserializeFromJson(defaultBuilder.parse(src), dst);
 }
 /// ditto
 T deserializeFromJsonString(T)(in char[] src) @safe
 {
-	return deserializeFromJson!T(g_defaultBuilder.parse(src));
+	return deserializeFromJson!T(defaultBuilder.parse(src));
 }
 ///
 @safe unittest
@@ -4608,6 +4696,97 @@ T deserializeFromJsonString(T)(in char[] src) @safe
 	check("{a\r\n:\r\n 1^x}", 3, 3);
 	check("[\r\n1,\r\n2^x]", 3, 2);
 	check("{\n} ^/x", 2, 3);
+}
+
+// strictな解析でエラーになる入力と、既定の解析結果
+@safe unittest
+{
+	Json5Builder lenient;
+	Json5Builder strict;
+	strict.strict = true;
+	
+	string toStr(string src)
+	{
+		auto app = appender!string();
+		lenient.toPrettyString(app, lenient.parse(src), "", "");
+		return app.data;
+	}
+	void check(string src, string expected)
+	{
+		assertThrown!Exception(strict.parse(src), src);
+		assert(toStr(src) == expected, src);
+	}
+	void checkUndefined(string src)
+	{
+		assertThrown!Exception(strict.parse(src), src);
+		assert(lenient.parse(src).type == Json5Type.undefined, src);
+	}
+	
+	// 値がない・値の後ろに余分な文字がある
+	foreach (src; ["", "  ", "// c", "xyz"])
+		checkUndefined(src);
+	check("1x", "1");
+	check("nullx", "null");
+	check("{} {}", "{}");
+	check("1,", "1");
+	check("[]]", "[]");
+	check("0x1.5", ".5");
+	
+	// 閉じ忘れ
+	foreach (src; ["{", "{a:", "{a:1", "{a:1,", "[", "[1", "[1,", "[[1]", "{a:{b:1}", "/* c", "{a:1 /* c"])
+		checkUndefined(src);
+	check(`"abc`, `"abc"`);
+	check(`'abc`, `'abc'`);
+	assertThrown!Exception(strict.parse("1 /* c"));
+	assert(lenient.parse("1 /* c").get!int == 1);
+	
+	// 数値
+	check("1.2.3", "1.2");
+	check("1..2", "1.0");
+	check("01", "1");
+	check("-01", "-1");
+	check("00", "0");
+	check("010.5", "10.5");
+	
+	// 文字列
+	check("\"a\nb\"", `"a\nb"`);
+	check("'a\rb'", `'a\nb'`);
+	check(`"\1"`, `"1"`);
+	check(`"\01"`, `"\01"`);
+	check(`'\x4'`, `'x4'`);
+	check(`"\xZZ"`, `"xZZ"`);
+	
+	// キー・入れ子のコメント
+	check("{1a: 1}", "{ 1a: 1 }");
+	assertThrown!Exception(strict.parse("/* a /* b */ c */ 1"));
+	assert(lenient.parse("/* a /* b */ c */ 1").get!int == 1);
+	
+	// エラー位置
+	assert(collectExceptionMsg(strict.parse("{a: [1,\n 2")).endsWith(" 10 (line = 2, column = 3)"));
+	assert(collectExceptionMsg(strict.parse("{a: 1")).endsWith(" 5 (line = 1, column = 6)"));
+	assert(collectExceptionMsg(strict.parse("1 x")).endsWith(" 2 (line = 1, column = 3)"));
+	assert(collectExceptionMsg(strict.parse("\nxyz")).endsWith(" 1 (line = 2, column = 1)"));
+}
+
+// 正しい入力は、strictでも既定と同じ結果になる
+@safe unittest
+{
+	Json5Builder lenient;
+	Json5Builder strict;
+	strict.strict = true;
+	
+	foreach (src; ["0", "-0", "0.5", ".5", "5.", "+.5", "10", "1e10", "0x0F", "-0x10", "NaN", "-Infinity",
+		"null", "true", "false", " \t\r\n1\r\n", "1 // c", "/* c */ 1 /* d */", "/* c\n */ 1 /* d\n */", "1 /**/",
+		`"a"`, `'a'`, `"\0"`, `"\0a"`, `"\'\"\n\u0041"`, "\"a\\\nb\"", "'a\\\r\nb'", "\"a\tb\"", `""`,
+		"{}", "[]", "{a: 1,}", "[1,]", `{"a": 1, 'b': 2, $_c1: 3}`, `{"1a": 1}`, "{a: 1, a: 2}",
+		"{a: 1, // c\n b: [1, {c: 2}] /* d */}", "[\n\t1,\n\t2\n]"])
+	{
+		auto app1 = appender!string();
+		auto app2 = appender!string();
+		lenient.toPrettyString(app1, lenient.parse(src));
+		strict.toPrettyString(app2, strict.parse(src));
+		assert(app1.data == app2.data, src);
+	}
 }
 
 // NaN・Infinityの解析
