@@ -1457,6 +1457,28 @@ public:
 	//##### MARK: - - JSON Perser
 	//##########################################################################
 	
+	// 読み終えた範囲の分だけ、エラーメッセージ用の行と列を進める
+	private static void advancePosition(in char[] consumed, ref size_t line, ref size_t col) @safe pure nothrow @nogc
+	{
+		foreach (i, c; consumed)
+		{
+			if (c == '\r' && i + 1 < consumed.length && consumed[i + 1] == '\n')
+			{
+				// CRLFは1つの改行なので、LFの側で数える
+				continue;
+			}
+			if (c == '\n' || c == '\r')
+			{
+				line++;
+				col = 1;
+			}
+			else
+			{
+				col++;
+			}
+		}
+	}
+	
 	private size_t parseStringImpl(ref JsonValue.JsonString dst, in char[] src,
 		ref size_t line, ref size_t col) @safe
 	{
@@ -1502,8 +1524,6 @@ public:
 					// Line continuation, skip
 					if (c == '\r' && i + 1 < src.length && src[i+1] == '\n')
 						i++;
-					line++;
-					col = 1;
 					break;
 				default:
 					str ~= c;
@@ -1514,16 +1534,14 @@ public:
 				if (c == '\r' && i + 1 < src.length && src[i+1] == '\n')
 					i++;
 				str ~= '\n';
-				line++;
-				col = 1;
 			}
 			else
 			{
 				str ~= c;
 			}
 			i++;
-			col++;
 		}
+		advancePosition(src[0 .. i], line, col);
 		dst = JsonValue.JsonString(str, false);
 		return i;
 	}
@@ -1572,8 +1590,6 @@ public:
 				case '\n', '\r':
 					if (c == '\r' && i + 1 < src.length && src[i+1] == '\n')
 						i++;
-					line++;
-					col = 1;
 					break;
 				default:
 					str ~= c;
@@ -1584,16 +1600,14 @@ public:
 				if (c == '\r' && i + 1 < src.length && src[i+1] == '\n')
 					i++;
 				str ~= '\n';
-				line++;
-				col = 1;
 			}
 			else
 			{
 				str ~= c;
 			}
 			i++;
-			col++;
 		}
+		advancePosition(src[0 .. i], line, col);
 		dst = JsonValue.JsonString(str, true);
 		return i;
 	}
@@ -1807,7 +1821,9 @@ public:
 			{
 				// Nested block comment
 				JsonValue.BlockComment nested;
-				size_t parsedLen = parseBlockCommentImpl(nested, src[index..$], line, col);
+				// 位置は外側のコメントの終端でまとめて進めるため、ここでは反映しない
+				size_t dummyLine, dummyCol;
+				size_t parsedLen = parseBlockCommentImpl(nested, src[index..$], dummyLine, dummyCol);
 				enforce(parsedLen > 0,
 					format("Failed to parse nested block comment at index %d (line = %d, column = %d)",
 					index, line, col));
@@ -1829,17 +1845,15 @@ public:
 				currentLine = allocStr();
 				if (c == '\r' && index + 1 < src.length && src[index + 1] == '\n')
 					index++;
-				line++;
-				col = 1;
 			}
 			else
 			{
 				currentLine ~= c;
-				col++;
 			}
 			index++;
 		}
 		commentLines ~= currentLine;
+		advancePosition(src[0 .. index], line, col);
 		dst.value = commentLines;
 		return index;
 	}
@@ -1897,11 +1911,10 @@ public:
 		return 0;
 	}
 	private size_t parseObjectKeyValueImpl(ref JsonValue.JsonKey dstKey, ref JsonValue dstValue,
-		in char[] src, ref size_t line, ref size_t col) @safe
+		in char[] src, size_t offset, ref size_t line, ref size_t col) @safe
 	{
 		// srcは必ずキーの先頭
 		size_t index = 0;
-		col++;
 		void trailingCommentCheck(ref JsonValue dstVal)
 		{
 			JsonValue.TrailingComment trailingComment;
@@ -1920,7 +1933,7 @@ public:
 				JsonValue.LineComment lc;
 				size_t parsedLen = parseLineCommentImpl(lc, src[index..$]);
 				enforce(parsedLen > 0,
-					format("Failed to parse line comment at index %d (line = %d, column = %d)", index, line, col));
+					format("Failed to parse line comment at index %d (line = %d, column = %d)", offset + index, line, col));
 				dstValue._comments ~= JsonValue.Comment(lc);
 				index += parsedLen;
 				col   += parsedLen;
@@ -1930,14 +1943,14 @@ public:
 				JsonValue.BlockComment bc;
 				size_t parsedLen = parseBlockCommentImpl(bc, src[index..$], line, col);
 				enforce(parsedLen > 0,
-					format("Failed to parse block comment at index %d (line = %d, column = %d)", index, line, col));
+					format("Failed to parse block comment at index %d (line = %d, column = %d)", offset + index, line, col));
 				dstValue._comments ~= JsonValue.Comment(bc);
 				index += parsedLen;
 			}
 			else
 			{
 				enforce(false,
-					format("Unexpected '/' when parsing object key %d (line = %d, column = %d)", index, line, col));
+					format("Unexpected '/' when parsing object key %d (line = %d, column = %d)", offset + index, line, col));
 			}
 		}
 		// キー解析
@@ -1948,7 +1961,6 @@ public:
 			enforce(parsedLen > 0, "Failed to parse double-quoted key");
 			dstKey = JsonValue.JsonKey(tmpKey.value, QuotedStyle.doubleQuoted);
 			index += parsedLen;
-			col   += parsedLen;
 		}
 		else if (src[index] == '\'')
 		{
@@ -1957,7 +1969,6 @@ public:
 			enforce(parsedLen > 0, "Failed to parse single-quoted key");
 			dstKey = JsonValue.JsonKey(tmpKey.value, QuotedStyle.singleQuoted);
 			index += parsedLen;
-			col   += parsedLen;
 		}
 		else
 		{
@@ -2011,16 +2022,16 @@ public:
 			switch (src[index])
 			{
 			case '{':
-				size_t parsedLen = parseObjectImpl(dstValue, src[index..$], line, col);
+				size_t parsedLen = parseObjectImpl(dstValue, src[index..$], offset + index, line, col);
 				enforce(parsedLen > 0,
-					format("Failed to parse object at index %d (line = %d, column = %d)", index, line, col));
+					format("Failed to parse object at index %d (line = %d, column = %d)", offset + index, line, col));
 				index += parsedLen;
 				trailingCommentCheck(dstValue);
 				return index;
 			case '[':
-				size_t parsedLen = parseArrayImpl(dstValue, src[index..$], line, col);
+				size_t parsedLen = parseArrayImpl(dstValue, src[index..$], offset + index, line, col);
 				enforce(parsedLen > 0,
-					format("Failed to parse array at index %d (line = %d, column = %d)", index, line, col));
+					format("Failed to parse array at index %d (line = %d, column = %d)", offset + index, line, col));
 				index += parsedLen;
 				trailingCommentCheck(dstValue);
 				return index;
@@ -2047,6 +2058,8 @@ public:
 				col++;
 				break;
 			case '\n', '\r':
+				if (src[index] == '\r' && index + 1 < src.length && src[index + 1] == '\n')
+					index++;
 				index++;
 				line++;
 				col = 1;
@@ -2054,7 +2067,7 @@ public:
 			case '-', '+', '.', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'I', 'N':
 				size_t parsedLen = parseNumberImpl(dstValue, src[index..$]);
 				enforce(parsedLen > 0,
-					format("Failed to parse number at index %d (line = %d, column = %d)", index, line, col));
+					format("Failed to parse number at index %d (line = %d, column = %d)", offset + index, line, col));
 				index += parsedLen;
 				col   += parsedLen;
 				trailingCommentCheck(dstValue);
@@ -2087,7 +2100,7 @@ public:
 		return index;
 	}
 	
-	private size_t parseObjectImpl(ref JsonValue dst, in char[] src, ref size_t line, ref size_t col) @safe
+	private size_t parseObjectImpl(ref JsonValue dst, in char[] src, size_t offset, ref size_t line, ref size_t col) @safe
 	{
 		// Parse JSON5 object starting with `{`
 		assert(src.length >= 1 && src[0] == '{', "Invalid json object");
@@ -2156,7 +2169,7 @@ public:
 					JsonValue.LineComment lc;
 					size_t parsedLen = parseLineCommentImpl(lc, src[index..$]);
 					enforce(parsedLen > 0,
-						format("Failed to parse line comment at index %d (line = %d, column = %d)", index, line, col));
+						format("Failed to parse line comment at index %d (line = %d, column = %d)", offset + index, line, col));
 					assert(dst.type == JsonValue.Type.undefined);
 					currValue._comments ~= JsonValue.Comment(lc);
 					index += parsedLen;
@@ -2167,25 +2180,23 @@ public:
 					JsonValue.BlockComment bc;
 					size_t parsedLen = parseBlockCommentImpl(bc, src[index..$], line, col);
 					enforce(parsedLen > 0,
-						format("Failed to parse line comment at index %d (line = %d, column = %d)", index, line, col));
+						format("Failed to parse line comment at index %d (line = %d, column = %d)", offset + index, line, col));
 					currValue._comments ~= JsonValue.Comment(bc);
 					index += parsedLen;
-					col   += parsedLen;
 				}
 				else
 				{
-					enforce(false, format("Unexpected '/' at index %d (line = %d, column = %d)", index, line, col));
+					enforce(false, format("Unexpected '/' at index %d (line = %d, column = %d)", offset + index, line, col));
 				}
 				break;
 			default:
 				// Parse key-value pair
 				if (expectKey)
 				{
-					size_t parsedLen = parseObjectKeyValueImpl(currKey, currValue, src[index..$], line, col);
+					size_t parsedLen = parseObjectKeyValueImpl(currKey, currValue, src[index..$], offset + index, line, col);
 					enforce(parsedLen > 0,
-						format("Failed to parse object key-value pair at index %d (line = %d, column = %d)", index, line, col));
+						format("Failed to parse object key-value pair at index %d (line = %d, column = %d)", offset + index, line, col));
 					index += parsedLen;
-					col   += parsedLen;
 					expectKey = false;
 					expectComma = true;
 					tailingComma = false;
@@ -2208,24 +2219,23 @@ public:
 					else
 					{
 						enforce(false,
-							format("Expected ',' at index %d (line = %d, column = %d)", index, line, col));
+							format("Expected ',' at index %d (line = %d, column = %d)", offset + index, line, col));
 					}
 				}
 				else
 				{
 					enforce(false,
-						format("Unexpected token at index %d (line = %d, column = %d)", index, line, col));
+						format("Unexpected token at index %d (line = %d, column = %d)", offset + index, line, col));
 				}
 			}
 		}
 		return index;
 	}
 	
-	private size_t parseArrayElementImpl(ref JsonValue dst, in char[] src, ref size_t line, ref size_t col)
+	private size_t parseArrayElementImpl(ref JsonValue dst, in char[] src, size_t offset, ref size_t line, ref size_t col)
 	{
 		// srcは必ず値の先頭
 		size_t index = 0;
-		col++;
 		void trailingCommentCheck(ref JsonValue dstVal)
 		{
 			JsonValue.TrailingComment trailingComment;
@@ -2242,16 +2252,16 @@ public:
 			switch (src[index])
 			{
 			case '{':
-				size_t parsedLen = parseObjectImpl(dst, src[index..$], line, col);
+				size_t parsedLen = parseObjectImpl(dst, src[index..$], offset + index, line, col);
 				enforce(parsedLen > 0,
-					format("Failed to parse object at index %d (line = %d, column = %d)", index, line, col));
+					format("Failed to parse object at index %d (line = %d, column = %d)", offset + index, line, col));
 				index += parsedLen;
 				trailingCommentCheck(dst);
 				return index;
 			case '[':
-				size_t parsedLen = parseArrayImpl(dst, src[index..$], line, col);
+				size_t parsedLen = parseArrayImpl(dst, src[index..$], offset + index, line, col);
 				enforce(parsedLen > 0,
-					format("Failed to parse array at index %d (line = %d, column = %d)", index, line, col));
+					format("Failed to parse array at index %d (line = %d, column = %d)", offset + index, line, col));
 				index += parsedLen;
 				trailingCommentCheck(dst);
 				return index;
@@ -2277,7 +2287,7 @@ public:
 					JsonValue.LineComment lc;
 					size_t parsedLen = parseLineCommentImpl(lc, src[index..$]);
 					enforce(parsedLen > 0,
-						format("Failed to parse line comment at index %d (line = %d, column = %d)", index, line, col));
+						format("Failed to parse line comment at index %d (line = %d, column = %d)", offset + index, line, col));
 					dst._comments ~= JsonValue.Comment(lc);
 					index += parsedLen;
 					col   += parsedLen;
@@ -2287,14 +2297,13 @@ public:
 					JsonValue.BlockComment bc;
 					size_t parsedLen = parseBlockCommentImpl(bc, src[index..$], line, col);
 					enforce(parsedLen > 0,
-						format("Failed to parse block comment at index %d (line = %d, column = %d)", index, line, col));
+						format("Failed to parse block comment at index %d (line = %d, column = %d)", offset + index, line, col));
 					dst._comments ~= JsonValue.Comment(bc);
 					index += parsedLen;
-					col   += parsedLen;
 				}
 				else
 				{
-					enforce(false, format("Unexpected '/' at index %d (line = %d, column = %d)", index, line, col));
+					enforce(false, format("Unexpected '/' at index %d (line = %d, column = %d)", offset + index, line, col));
 				}
 				break;
 			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
@@ -2311,7 +2320,7 @@ public:
 			case '-', '+', '.', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'I', 'N':
 				size_t parsedLen = parseNumberImpl(dst, src[index..$]);
 				enforce(parsedLen > 0,
-					format("Failed to parse number at index %d (line = %d, column = %d)", index, line, col));
+					format("Failed to parse number at index %d (line = %d, column = %d)", offset + index, line, col));
 				index += parsedLen;
 				col   += parsedLen;
 				trailingCommentCheck(dst);
@@ -2344,7 +2353,7 @@ public:
 		return index;
 	}
 	
-	private size_t parseArrayImpl(ref JsonValue dst, in char[] src, ref size_t line, ref size_t col) @safe
+	private size_t parseArrayImpl(ref JsonValue dst, in char[] src, size_t offset, ref size_t line, ref size_t col) @safe
 	{
 		// Parse JSON5 object starting with `[`
 		assert(src.length >= 1 && src[0] == '[', "Invalid json object");
@@ -2409,7 +2418,7 @@ public:
 					JsonValue.LineComment lc;
 					size_t parsedLen = parseLineCommentImpl(lc, src[index..$]);
 					enforce(parsedLen > 0,
-						format("Failed to parse line comment at index %d (line = %d, column = %d)", index, line, col));
+						format("Failed to parse line comment at index %d (line = %d, column = %d)", offset + index, line, col));
 					currValue._comments ~= JsonValue.Comment(lc);
 					index += parsedLen;
 					col   += parsedLen;
@@ -2419,25 +2428,23 @@ public:
 					JsonValue.BlockComment bc;
 					size_t parsedLen = parseBlockCommentImpl(bc, src[index..$], line, col);
 					enforce(parsedLen > 0,
-						format("Failed to parse block comment at index %d (line = %d, column = %d)", index, line, col));
+						format("Failed to parse block comment at index %d (line = %d, column = %d)", offset + index, line, col));
 					currValue._comments ~= JsonValue.Comment(bc);
 					index += parsedLen;
-					col   += parsedLen;
 				}
 				else
 				{
-					enforce(false, format("Unexpected '/' at index %d (line = %d, column = %d)", index, line, col));
+					enforce(false, format("Unexpected '/' at index %d (line = %d, column = %d)", offset + index, line, col));
 				}
 				break;
 			default:
 				if (expectValue)
 				{
 					// Parse value
-					size_t parsedLen = parseArrayElementImpl(currValue, src[index..$], line, col);
+					size_t parsedLen = parseArrayElementImpl(currValue, src[index..$], offset + index, line, col);
 					enforce(parsedLen > 0,
-						format("Failed to parse array element at index %d (line = %d, column = %d)", index, line, col));
+						format("Failed to parse array element at index %d (line = %d, column = %d)", offset + index, line, col));
 					index += parsedLen;
-					col   += parsedLen;
 					expectValue = false;
 					expectComma = true;
 					tailingComma = false;
@@ -2458,12 +2465,12 @@ public:
 					}
 					else
 					{
-						enforce(false, format("Expected ',' at index %d (line = %d, column = %d)", index, line, col));
+						enforce(false, format("Expected ',' at index %d (line = %d, column = %d)", offset + index, line, col));
 					}
 				}
 				else
 				{
-					enforce(false, format("Unexpected token at index %d (line = %d, column = %d)", index, line, col));
+					enforce(false, format("Unexpected token at index %d (line = %d, column = %d)", offset + index, line, col));
 				}
 				break;
 			}
@@ -2499,17 +2506,15 @@ public:
 			switch (src[index])
 			{
 			case '{':
-				size_t parsedLen = parseObjectImpl(ret, src[index..$], line, col);
+				size_t parsedLen = parseObjectImpl(ret, src[index..$], index, line, col);
 				enforce(parsedLen > 0, format("Failed to parse object at index %s", index));
 				index += parsedLen;
-				col   += parsedLen;
 				trailingCommentCheck();
 				continue;
 			case '[':
-				size_t parsedLen = parseArrayImpl(ret, src[index..$], line, col);
+				size_t parsedLen = parseArrayImpl(ret, src[index..$], index, line, col);
 				enforce(parsedLen > 0, format("Failed to parse array at index %s", index));
 				index += parsedLen;
-				col   += parsedLen;
 				trailingCommentCheck();
 				continue;
 			case '"':
@@ -2519,7 +2524,6 @@ public:
 					format("Failed to parse string at index %d (line = %d, column = %d)", index, line, col));
 				ret._assignInst(tmpStr);
 				index += parsedLen;
-				col   += parsedLen;
 				trailingCommentCheck();
 				continue;
 			case '\'':
@@ -2528,7 +2532,6 @@ public:
 				enforce(parsedLen > 0, format("Failed to parse single quote string at index %s", index));
 				ret._assignInst(tmpStr);
 				index += parsedLen;
-				col   += parsedLen;
 				trailingCommentCheck();
 				continue;
 			case '/':
@@ -2553,7 +2556,6 @@ public:
 						format("Failed to parse line comment at index %d (line = %d, column = %d)", index, line, col));
 					ret._comments ~= JsonValue.Comment(bc);
 					index += parsedLen;
-					col   += parsedLen;
 				}
 				else
 				{
@@ -4547,6 +4549,65 @@ T deserializeFromJsonString(T)(in char[] src) @safe
 	auto app = appender!(char[])();
 	builder.toPrettyString(app, jv, "", "");
 	assert(builder.deserialize!Data(builder.parse(app.data)) == Data(-1, -1.5, [-2, -16, 3, 4]));
+}
+
+// 構文エラーの位置
+@safe unittest
+{
+	// `^` の直後でエラーになる入力と、その位置の行・列を渡す
+	void check(string marked, size_t line, size_t col, size_t callerLine = __LINE__)
+	{
+		Json5Builder builder;
+		const index = marked.indexOf('^');
+		const msg = collectExceptionMsg(builder.parse(marked[0 .. index] ~ marked[index + 1 .. $]));
+		const expected = format(" %d (line = %d, column = %d)", index, line, col);
+		assert(msg.endsWith(expected), format("L%d: `%s` does not end with `%s`", callerLine, msg, expected));
+	}
+	
+	// オブジェクト・配列・ルート
+	check("{a: 1^x}", 1, 6);
+	check("[1^x]", 1, 3);
+	check("{a: 1, b: 2^x}", 1, 12);
+	check("[null, true^x]", 1, 12);
+	check("{a: ^/x}", 1, 5);
+	check("{a ^/x: 1}", 1, 4);
+	check("[1, ^/x]", 1, 5);
+	check("{} ^/x", 1, 4);
+	check("[] ^/x", 1, 4);
+	check("1 ^/x", 1, 3);
+	
+	// 入れ子
+	check("{b: {a: 1^x}}", 1, 10);
+	check("[[1^x]]", 1, 4);
+	check("{b: [1, {c: 2^x}]}", 1, 14);
+	check("{b: {c: 1}^x}", 1, 11);
+	check("[[1]^x]", 1, 5);
+	
+	// 文字列・引用符付きのキー
+	check(`"s" ^/x`, 1, 5);
+	check(`'s' ^/x`, 1, 5);
+	check(`["\n\u0041\""^x]`, 1, 14);
+	check(`['s'^x]`, 1, 5);
+	check(`{"a": 's'^x}`, 1, 10);
+	check(`{'a': "s"^x}`, 1, 10);
+	check("[\"a\\\nb\"^x]", 2, 3);
+	check("['a\\\r\nb'^x]", 2, 3);
+	
+	// コメント
+	check("/* c */ ^/x", 1, 9);
+	check("{/* c */ a: /* c */ 1^x}", 1, 22);
+	check("[/* /* n */ */ 1^x]", 1, 17);
+	check("[1 /* c */^x]", 1, 11);
+	check("[1 /* c\n */^x]", 2, 4);
+	check("[/* c\r\n /* n\r\n */ */ 1^x]", 3, 9);
+	check("[1, // c\n 2^x]", 2, 3);
+	
+	// 改行
+	check("{\n  a: 1^x}", 2, 7);
+	check("{a:\n 1^x}", 2, 3);
+	check("{a\r\n:\r\n 1^x}", 3, 3);
+	check("[\r\n1,\r\n2^x]", 3, 2);
+	check("{\n} ^/x", 2, 3);
 }
 
 // NaN・Infinityの解析
