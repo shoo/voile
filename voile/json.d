@@ -2273,6 +2273,14 @@ private:
 	JSONValue          _payload;
 	JSONValue[string]  _headers;
 	immutable(ubyte)[] _signature;
+	
+	// 鍵の長さとalgの組み合わせは外部から与えられたトークンで決まるため、Errorではなく例外にする
+	static ubyte[32] _toECDSAKey(const(ubyte)[] key) @safe pure
+	{
+		enforce(key.length >= 32, "JWT key for ES256/ES256K must be at least 32 bytes");
+		ubyte[32] ret = key[0..32];
+		return ret;
+	}
 public:
 	/***************************************************************************
 	 * 
@@ -2291,7 +2299,15 @@ public:
 	
 	
 	/***************************************************************************
+	 * コンストラクター
 	 * 
+	 * トークンを渡した場合は、`key` で署名を検証してから読み込む。`key` が `null` の場合は、`key` による検証を行わない。
+	 * 
+	 * `ES256` と `ES256K` では、`key` の先頭の32バイトを秘密鍵として使用する。
+	 * 
+	 * Throws:
+	 *      トークンの形式が不正な場合や、検証に失敗した場合は `Exception` を投げる。
+	 *      トークンの `alg` が `ES256` か `ES256K` で、`key` が32バイトに満たない場合も同様。
 	 */
 	this(const(char)[] jwt, const(ubyte)[] key = null)
 	{
@@ -2358,7 +2374,7 @@ public:
 			}
 			if (key !is null)
 			{
-				auto pubKey = createECDSAP256PublicKey(key[0..32].staticArray!32);
+				auto pubKey = createECDSAP256PublicKey(_toECDSAKey(key));
 				auto sign = decodeBase64URL(jwtElms[2]);
 				enforce(ES256Verifier(pubKey).verify(sign, signedMessage), verrmsg);
 			}
@@ -2378,7 +2394,7 @@ public:
 			}
 			if (key !is null)
 			{
-				auto pubKey = createECDSAP256KPublicKey(key[0..32].staticArray!32);
+				auto pubKey = createECDSAP256KPublicKey(_toECDSAKey(key));
 				auto sign = decodeBase64URL(jwtElms[2]);
 				enforce(ES256KVerifier(pubKey).verify(sign, signedMessage), verrmsg);
 			}
@@ -2549,7 +2565,12 @@ public:
 	}
 	
 	/***************************************************************************
+	 * 署名したトークンの文字列を取得する
 	 * 
+	 * Returns:
+	 *      署名したトークン
+	 * Throws:
+	 *      `algorithm` が `ES256` か `ES256K` で、鍵が32バイトに満たない場合は `Exception` を投げる。
 	 */
 	string toString() const
 	{
@@ -2571,10 +2592,10 @@ public:
 		case Algorithm.HS512:
 			return ret ~ "." ~ cast(string)B64.encode(ret.representation.hmac!SHA512(_key));
 		case Algorithm.ES256:
-			ubyte[32] key = staticArray!32(_key[0..32]);
+			ubyte[32] key = _toECDSAKey(_key);
 			return ret ~ "." ~ cast(string)B64.encode(ES256Signer(key).sign(ret.representation));
 		case Algorithm.ES256K:
-			ubyte[32] key = staticArray!32(_key[0..32]);
+			ubyte[32] key = _toECDSAKey(_key);
 			return ret ~ "." ~ cast(string)B64.encode(ES256KSigner(key).sign(ret.representation));
 		}
 	}
@@ -2656,6 +2677,38 @@ public:
 	assert(jwt2.header["alg"].str == "ES256K");
 	assert(jwt2.header["jwk"]["kty"].str == "EC");
 	assert(jwt2.header["jwk"]["crv"].str == "P-256K");
+}
+
+// ES256とES256Kでは、鍵が32バイトに満たなければ、検証でも署名でもExceptionになる
+@system unittest
+{
+	import std.exception: assertThrown;
+	static immutable ubyte[33] key = 1;
+	foreach (algo; [JWTValue.Algorithm.ES256, JWTValue.Algorithm.ES256K])
+	{
+		auto jwt = JWTValue(algo, key[0 .. 32]);
+		jwt["testkey"] = "testvalue";
+		immutable token = jwt.toString();
+		
+		foreach (len; [0, 6, 31])
+		{
+			assertThrown!Exception(JWTValue(token, key[0 .. len]));
+			assertThrown!Exception(JWTValue(algo, key[0 .. len]).toString());
+		}
+		// 鍵なしで読み込んだトークンは、署名できない
+		auto jwtNoKey = JWTValue(token, (ubyte[]).init);
+		assert(jwtNoKey["testkey"].str == "testvalue");
+		assertThrown!Exception(jwtNoKey.toString());
+		
+		// 32バイトを超える鍵は、先頭の32バイトを使う
+		foreach (len; [32, 33])
+		{
+			assert(JWTValue(token, key[0 .. len])["testkey"].str == "testvalue");
+			auto signed = JWTValue(algo, key[0 .. len]);
+			signed["testkey"] = "testvalue";
+			assert(JWTValue(signed.toString(), key[0 .. 32])["testkey"].str == "testvalue");
+		}
+	}
 }
 
 // Base64URLとして不正なトークンは、どの部分が不正でもExceptionになる
