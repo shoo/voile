@@ -7,7 +7,7 @@ import std.json, std.traits, std.meta, std.conv, std.array;
 import std.typecons: Rebindable;
 import std.sumtype: SumType, isSumType;
 import std.typecons: Tuple;
-import voile.misc: assumePure;
+import voile.misc: assumePure, decodeBase64URL;
 import voile.munion;
 import voile.attr;
 
@@ -2299,7 +2299,7 @@ public:
 		alias B64 = Base64URLNoPadding;
 		auto jwtElms = split(jwt, '.');
 		enforce(jwtElms.length == 3, "Unknown format");
-		auto hdr = parseJSON(cast(const(char)[])B64.decode(jwtElms[0]));
+		auto hdr = parseJSON(cast(const(char)[])decodeBase64URL(jwtElms[0]));
 		foreach (k, v; hdr.object)
 			_headers[k] = v;
 		type = enforce("typ" in _headers, "Unknown format").str;
@@ -2348,18 +2348,18 @@ public:
 			{
 				enforce(jwk.object["kty"].str == "EC");
 				enforce(jwk.object["crv"].str == "P-256");
-				auto crvX = B64.decode(jwk.object["x"].str);
-				auto crvY = B64.decode(jwk.object["y"].str);
+				auto crvX = decodeBase64URL(jwk.object["x"].str);
+				auto crvY = decodeBase64URL(jwk.object["y"].str);
 				enforce(crvX.length == 32);
 				enforce(crvY.length == 32);
 				ubyte[65] pubKey = staticArray!65(cast(ubyte[])[0x04] ~ crvX[0..32] ~ crvY[0..32]);
-				auto sign = B64.decode(jwtElms[2]);
+				auto sign = decodeBase64URL(jwtElms[2]);
 				enforce(ES256Verifier(pubKey).verify(sign, signedMessage), verrmsg);
 			}
 			if (key !is null)
 			{
 				auto pubKey = createECDSAP256PublicKey(key[0..32].staticArray!32);
-				auto sign = B64.decode(jwtElms[2]);
+				auto sign = decodeBase64URL(jwtElms[2]);
 				enforce(ES256Verifier(pubKey).verify(sign, signedMessage), verrmsg);
 			}
 			break;
@@ -2368,26 +2368,26 @@ public:
 			{
 				enforce(jwk.object["kty"].str == "EC");
 				enforce(jwk.object["crv"].str == "P-256K");
-				auto crvX = B64.decode(jwk.object["x"].str);
-				auto crvY = B64.decode(jwk.object["y"].str);
+				auto crvX = decodeBase64URL(jwk.object["x"].str);
+				auto crvY = decodeBase64URL(jwk.object["y"].str);
 				enforce(crvX.length == 32);
 				enforce(crvY.length == 32);
 				ubyte[65] pubKey = staticArray!65(cast(ubyte[])[0x04] ~ crvX[0..32] ~ crvY[0..32]);
-				auto sign = B64.decode(jwtElms[2]);
+				auto sign = decodeBase64URL(jwtElms[2]);
 				enforce(ES256KVerifier(pubKey).verify(sign, signedMessage), verrmsg);
 			}
 			if (key !is null)
 			{
 				auto pubKey = createECDSAP256KPublicKey(key[0..32].staticArray!32);
-				auto sign = B64.decode(jwtElms[2]);
+				auto sign = decodeBase64URL(jwtElms[2]);
 				enforce(ES256KVerifier(pubKey).verify(sign, signedMessage), verrmsg);
 			}
 			break;
 		}
 		
 		_key = key.idup;
-		_payload = parseJSON(cast(const(char)[])B64.decode(jwtElms[1]));
-		_signature = B64.decode(jwtElms[2]);
+		_payload = parseJSON(cast(const(char)[])decodeBase64URL(jwtElms[1]));
+		_signature = decodeBase64URL(jwtElms[2]);
 	}
 	
 	/// ditto
@@ -2656,6 +2656,54 @@ public:
 	assert(jwt2.header["alg"].str == "ES256K");
 	assert(jwt2.header["jwk"]["kty"].str == "EC");
 	assert(jwt2.header["jwk"]["crv"].str == "P-256K");
+}
+
+// Base64URLとして不正なトークンは、どの部分が不正でもExceptionになる
+@system unittest
+{
+	import std.base64: Base64URLNoPadding, Base64Exception;
+	import std.exception: assertThrown;
+	import std.format: format;
+	import std.string: representation;
+	static string enc(string src)
+	{
+		return Base64URLNoPadding.encode(src.representation).idup;
+	}
+	enum key = "01234567890123456789012345678901";
+	enum hs = `{"typ":"JWT","alg":"HS256"}`;
+	enum es = `{"typ":"JWT","alg":"%s"%s}`;
+	enum jwk = `,"jwk":{"kty":"EC","crv":"%s","x":"%s","y":"%s"}`;
+	immutable payload = enc(`{"a":1}`);
+	
+	void check(string token)
+	{
+		// 後ろに有効な文字が続く場合に、範囲外を読まないことも確かめる
+		immutable buf = token ~ "AAAA";
+		assertThrown!Base64Exception(JWTValue(buf[0 .. token.length], key), token);
+		assertThrown!Base64Exception(JWTValue(buf[0 .. token.length], (ubyte[]).init), token);
+	}
+	
+	foreach (bad; ["A", "AAAAA", "AA\0A"])
+	{
+		// ヘッダー
+		check(bad ~ "." ~ payload ~ ".AAAA");
+		// ペイロードと署名(署名を検証しない場合)
+		foreach (token; [enc(hs) ~ "." ~ bad ~ ".AAAA", enc(hs) ~ "." ~ payload ~ "." ~ bad])
+		{
+			immutable buf = token ~ "AAAA";
+			assertThrown!Base64Exception(JWTValue(buf[0 .. token.length], (ubyte[]).init), token);
+		}
+		foreach (alg, crv; ["ES256": "P-256", "ES256K": "P-256K"])
+		{
+			// 検証する前に復号する署名
+			check(enc(format(es, alg, "")) ~ "." ~ payload ~ "." ~ bad);
+			// 検証する前に復号する公開鍵。JSONではNUL文字をエスケープする
+			immutable badJson = bad.replace("\0", `\u0000`);
+			immutable good = Base64URLNoPadding.encode(new ubyte[32]).idup;
+			check(enc(format(es, alg, format(jwk, crv, badJson, good))) ~ "." ~ payload ~ ".AAAA");
+			check(enc(format(es, alg, format(jwk, crv, good, badJson))) ~ "." ~ payload ~ ".AAAA");
+		}
+	}
 }
 
 /*******************************************************************************
