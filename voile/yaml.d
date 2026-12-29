@@ -8,6 +8,13 @@
  * - D型 ↔ YAML値ツリーの相互変換 (`serializeToYaml` / `deserializeFromYaml`)
  * - コメント・数値表現・記述スタイル（block/flow・ケツカンマ等）の維持
  * 
+ * 基本方針:
+ * 
+ * デシリアライズは、既定では例外を極力投げず、変換先の型に合わない値を規定値とする。
+ * 異常を検出したい場合は `YamlBuilder.strict` を `true` にする。その場合は例外を投げる。
+ * `deserializeFromYaml` などのモジュール関数は、常に既定の動作になる。
+ * なお、YAMLテキストの構文の誤りは、`strict` によらず `YamlParseException` を投げる。
+ * 
  * 非対応機能:
  * - 複数ドキュメントストリーム (`---`/`...`/ディレクティブ)
  * - 非スカラーキー (`? complex-key`)
@@ -1070,14 +1077,14 @@ private:
 	}
 	// _reqで始まるメソッドは値の種類を確かめず、種類が違うと別の値の領域を読んでしまう。
 	// デシリアライズでは、要素やメンバーを読む前に必ずこのメソッドで確認する。
-	// nullとundefinedは「値なし」とし、falseを返す。
-	bool _hasContents(Type expected) const @safe
+	// nullとundefinedは「値なし」であり、種類の誤りではないため、strictでも例外にしない。
+	bool _hasContents(bool strict, in Type[] expected...) const @safe
 	{
-		if (type == Type.nullfied || type == Type.undefined)
-			return false;
-		enforce(type == expected,
-			format("Cannot deserialize: %s is required, but the value is %s", expected, type));
-		return true;
+		if (expected.canFind(type))
+			return true;
+		enforce(!strict || type == Type.nullfied || type == Type.undefined,
+			format("Cannot deserialize: %-(%s or %) is required, but the value is %s", expected, type));
+		return false;
 	}
 	void _assignInst(T)(T v) @trusted
 	{
@@ -1773,6 +1780,20 @@ public:
 	alias YamlSequence = YamlValue.YamlSequence;
 	/// ditto
 	alias YamlAlias = YamlValue.YamlAlias;
+	
+	// ==========================================================================
+	// MARK: - - Builder Options
+	// ==========================================================================
+	
+	/***************************************************************************
+	 * 変換先の型に合わない値をエラーにするかどうか
+	 * 
+	 * `false`(既定)の場合、`deserialize` は、値の種類が変換先の型と合わなければ規定値とする。
+	 * `true` の場合は、例外を投げる。値が変換先の型の範囲に収まるかどうかは確かめない。
+	 * 
+	 * `parse` の動作は変わらない。構文の誤りは、常に `YamlParseException` を投げる。
+	 */
+	bool strict = false;
 	
 private:
 	// ==========================================================================
@@ -6245,13 +6266,15 @@ public:
 	 *     - `@converter`/`@convBy`属性: 指定した変換関数を使う
 	 *     - `@essential`属性: 対応するキーが見つからない場合は例外を投げる
 	 * 
-	 * 値の種類が変換先の型と合わない場合は、次のように扱う。
+	 * 値の種類が変換先の型と合わない場合の動作は、`strict`で変わる。
 	 * 
-	 * - 配列・連想配列・構造体・クラスに、それぞれシーケンス・マッピング・マッピング以外の
-	 *   値を与えると、例外を投げる。ただし`null`と`undefined`は値がないものとして扱い、
-	 *   配列は空にし、それ以外は変更しない。
-	 * - `Tuple`にシーケンス以外の値を与えるか、要素が足りない場合は、例外を投げる。
-	 * - `bool`を返すオーバーロードは、例外を投げずに`false`を返す。
+	 * - `false`(既定): 例外を投げない。配列は空にし、整数や文字列などは型の既定値にする。
+	 *   連想配列、集約型、`Tuple`の足りない要素は変更しない。
+	 * - `true`: 例外を投げる。`bool`を返すオーバーロードは、代わりに`false`を返す。
+	 * 
+	 * `null`と`undefined`は値がないものとして扱い、`Tuple`を除いて種類の誤りとしない。
+	 * クラスのインスタンスは生成しない。変換先の参照が`null`の場合は、`null`のままとするか、
+	 * `strict`が`true`なら例外を投げる。先に生成しておくか、`fromYaml`を定義すること。
 	 * 
 	 * Params:
 	 *      src = デシリアライズ元の値
@@ -6264,21 +6287,37 @@ public:
 		static if (is(U == YamlValue))
 			dst = deepCopy(src);
 		else static if (isSomeString!T)
+		{
+			src.dereference()._hasContents(strict, YamlType.string);
 			dst = src.get!U;
+		}
 		else static if (isIntegral!T)
+		{
+			src.dereference()._hasContents(strict, YamlType.integer, YamlType.uinteger, YamlType.floating);
 			dst = src.get!U;
+		}
 		else static if (isFloatingPoint!T)
+		{
+			src.dereference()._hasContents(strict, YamlType.integer, YamlType.uinteger, YamlType.floating);
 			dst = src.get!U;
+		}
 		else static if (isBoolean!T)
+		{
+			src.dereference()._hasContents(strict,
+				YamlType.boolean, YamlType.integer, YamlType.uinteger, YamlType.string);
 			dst = src.get!U;
+		}
 		else static if (isBinary!T)
+		{
+			src.dereference()._hasContents(strict, YamlType.string);
 			dst = Base64URLNoPadding.decode(src.get!string);
+		}
 		else static if (is(T == typeof(null)))
 			dst = null;
 		else static if (isArray!T)
 		{
 			// 配列
-			if (src.dereference()._hasContents(YamlType.sequence))
+			if (src.dereference()._hasContents(strict, YamlType.sequence))
 			{
 				dst.length = src.dereference()._reqSeq.length;
 				foreach (i, ref e; src.dereference()._reqSeq)
@@ -6292,7 +6331,7 @@ public:
 		else static if (isAssociativeArray!T)
 		{
 			// 連想配列
-			if (src.dereference()._hasContents(YamlType.mapping)) foreach (ref e; src.dereference()._reqMap.byKeyValue)
+			if (src.dereference()._hasContents(strict, YamlType.mapping)) foreach (ref e; src.dereference()._reqMap.byKeyValue)
 			{
 				ValueType!T val;
 				deserializeImpl(e.value, val);
@@ -6301,12 +6340,15 @@ public:
 		}
 		else static if (isTuple!T)
 		{
-			enforce(src.dereference()._hasContents(YamlType.sequence)
-			 && src.dereference()._reqSeq.length >= dst.length,
+			immutable hasElements = src.dereference()._hasContents(strict, YamlType.sequence);
+			immutable elementCount = hasElements ? src.dereference()._reqSeq.length : 0;
+			enforce(!strict || elementCount >= dst.length,
 				format("Cannot deserialize: A sequence of %d or more elements is required", dst.length));
-			auto ary = src.dereference()._reqSeq;
 			static foreach (idx; 0..dst.length)
-				deserializeImpl(ary[idx], dst[idx]);
+			{
+				if (idx < elementCount)
+					deserializeImpl(src.dereference()._reqSeq[idx], dst[idx]);
+			}
 		}
 		else static if (isSumType!T)
 		{
@@ -6314,6 +6356,7 @@ public:
 			// 集約型バリアントはマッピング先頭の@kind属性のキー・値を手掛かりに
 			// 判別する。それ以外は整数/実数/文字列/真偽値/null/配列/連想配列の
 			// いずれかがユニークでなければならない(isSerializableSumType参照)
+			bool found = false;
 			final switch (src.dereference().type)
 			{
 			case YamlType.integer:
@@ -6324,6 +6367,7 @@ public:
 					Types[0] ret;
 					deserializeImpl(src, ret);
 					(() @trusted => dst = ret.move)();
+					found = true;
 				}
 				break;
 			case YamlType.floating:
@@ -6333,6 +6377,7 @@ public:
 					Types[0] ret;
 					deserializeImpl(src, ret);
 					(() @trusted => dst = ret.move)();
+					found = true;
 				}
 				break;
 			case YamlType.string:
@@ -6343,12 +6388,14 @@ public:
 					Types1[0] ret;
 					deserializeImpl(src, ret);
 					(() @trusted => dst = ret.move)();
+					found = true;
 				}
 				else static if (Types1.length == 0 && Types2.length == 1)
 				{
 					Types2[0] ret;
 					deserializeImpl(src, ret);
 					(() @trusted => dst = ret.move)();
+					found = true;
 				}
 				else
 				{
@@ -6378,6 +6425,7 @@ public:
 					Types[0] ret;
 					deserializeImpl(src, ret);
 					(() @trusted => dst = ret.move)();
+					found = true;
 				}
 				break;
 			case YamlType.sequence:
@@ -6387,6 +6435,7 @@ public:
 					Types[0] ret;
 					deserializeImpl(src, ret);
 					(() @trusted => dst = ret.move)();
+					found = true;
 				}
 				break;
 			case YamlType.mapping:
@@ -6425,6 +6474,7 @@ public:
 							E ret;
 							deserializeImpl(src, ret);
 							(() @trusted => dst = ret.move)();
+							found = true;
 						}
 					}
 				}
@@ -6437,12 +6487,16 @@ public:
 						Types[0] ret;
 						deserializeImpl(src, ret);
 						(() @trusted => dst = ret.move)();
+						found = true;
 					}
 				}
 				break;
 			case YamlType.alias_:
 				assert(0, "unreachable: dereference() must resolve YamlAlias");
 			}
+			enforce(!strict || found
+			 || src.dereference().type == YamlType.nullfied || src.dereference().type == YamlType.undefined,
+				format("Cannot deserialize: No type of the SumType matches the value of %s", src.dereference().type));
 		}
 		else static if (isAggregateType!T && hasConvertYamlMethodA!T)
 			dst = T.fromYaml(src);
@@ -6451,6 +6505,16 @@ public:
 		else static if (isAggregateType!T)
 		{
 			// その他の構造体・クラス
+			static if (is(T == class))
+			{
+				// インスタンスの確保はアロケーターの役割だが、未対応のため生成しない
+				if (dst is null)
+				{
+					enforce(!src.dereference()._hasContents(strict, YamlType.mapping) || !strict,
+						"Cannot deserialize: The destination class reference is null");
+					return;
+				}
+			}
 			static foreach (i, m; dst.tupleof[])
 			{{
 				// メンバー変数をデシリアライズ
@@ -6472,7 +6536,7 @@ public:
 					else
 						enum isIgnored = false;
 					if (!isIgnored
-					 && src.dereference()._hasContents(YamlType.mapping)) foreach (ref e; src.dereference()._reqMap.byKeyValue)
+					 && src.dereference()._hasContents(strict, YamlType.mapping)) foreach (ref e; src.dereference()._reqMap.byKeyValue)
 					{
 						static if (hasName!m)
 							enum memberName = getName!m;
@@ -11375,42 +11439,76 @@ stVal2: 16
 	assert(dat2.aa.length == 0);
 }
 
-// 種類の異なる値をデシリアライズすると、異常終了せずに例外またはfalseになる
+version (unittest)
+{
+	// strictの有無を指定してデシリアライズする
+	private T deserializeForTest(T)(string src, bool strict) @safe
+	{
+		YamlBuilder builder;
+		builder.strict = strict;
+		return builder.deserialize!T(builder.parse(src));
+	}
+}
+
+// 種類の異なる値は、既定では規定値とし、strictでは例外またはfalseになる
 @safe unittest
 {
 	import std.exception: assertThrown;
-	import std.typecons: Tuple;
+	import std.typecons: Tuple, tuple;
 	
 	static struct Point { int x = 7; }
+	static class PointClass { int x = 7; }
 	static struct Data(T) { T m; }
+	enum Color { red, blue }
 	
-	void checkNg(T)(string[] values...)
+	void check(T)(T expected, string[] values...)
 	{
 		foreach (v; values)
 		{
 			immutable src = "m: " ~ v;
+			assert(deserializeForTest!(Data!T)(src, false).m == expected, src);
+			assertThrown!Exception(deserializeForTest!(Data!T)(src, true), src);
+			
+			YamlBuilder builder;
 			Data!T dst;
-			assert(!deserializeFromYamlString(src, dst), src);
-			assertThrown!Exception(deserializeFromYamlString!(Data!T)(src), src);
+			assert(builder.deserialize(builder.parse(src), dst), src);
+			builder.strict = true;
+			assert(!builder.deserialize(builder.parse(src), dst), src);
 		}
 	}
-	checkNg!Point("1", "1.5", "true", "'a'", "''", "[]", "[1]");
-	checkNg!(string[])("1", "1.5", "true", "'a'", "''", "{}", "{x: 1}");
-	checkNg!(int[string])("1", "1.5", "true", "'a'", "''", "[]", "[1]");
-	checkNg!(Tuple!(int, string))("1", "1.5", "true", "'a'", "''", "{}", "{x: 1, y: 2}", "null", "[]", "[1]");
+	check(Point.init, "1", "1.5", "true", "'a'", "''", "[]", "[1]");
+	check((string[]).init, "1", "1.5", "true", "'a'", "''", "{}", "{x: 1}");
+	check((int[string]).init, "1", "1.5", "true", "'a'", "''", "[]", "[1]");
+	check(tuple(0, ""), "1", "1.5", "true", "'a'", "''", "{}", "{x: 1, y: 2}", "null", "[]");
+	check(tuple(1, ""), "[1]");
+	check(0, "true", "'a'", "[1]", "{x: 1}");
+	check(Color.red, "'blue'");
+	check(false, "1.5", "[1]");
+	check("", "1", "true", "{x: 1}");
+	check((immutable(ubyte)[]).init, "1", "[1]");
+	check(SumType!(int, string).init, "1.5", "true", "{x: 1}");
 	// 入れ子の要素の種類が異なる場合
-	checkNg!(Point[])("[{x: 1}, 1]");
-	checkNg!(int[][string])("{a: [1], b: 1}");
-	checkNg!(Tuple!(int, Point))("[1, 2]");
+	check([Point(1), Point.init], "[{x: 1}, 1]");
+	check(["a": [1], "b": (int[]).init], "{a: [1], b: 1}");
+	check(tuple(1, Point.init), "[1, 2]");
+	// インスタンスを生成しないため、参照がnullのクラスには書き込めない
+	foreach (src; ["1", "'a'", "[1]", "{x: 1}"])
+	{
+		assert(deserializeForTest!PointClass(src, false) is null, src);
+		assertThrown!Exception(deserializeForTest!PointClass(src, true), src);
+		assert(deserializeForTest!(PointClass[])("[" ~ src ~ "]", false)[0] is null, src);
+		assertThrown!Exception(deserializeForTest!(PointClass[])("[" ~ src ~ "]", true), src);
+	}
 }
 
-// nullと空の文書は、種類の誤りではなく「値なし」として扱う
+// strictでも、変換できる値と、値がないことを表すnullは例外にしない
 @safe unittest
 {
 	import std.exception: assertThrown, collectExceptionMsg;
 	import std.typecons: Tuple, tuple;
 	
 	static struct Point { int x = 7; }
+	static class PointClass { int x = 7; }
 	static struct Data
 	{
 		Point point = Point(3);
@@ -11419,30 +11517,50 @@ stVal2: 16
 	}
 	static struct Essential { @essential int x; }
 	
-	Data dst;
-	dst.map = ["k": 1];
-	assert(deserializeFromYamlString("point: null\nlist: ~\nmap:\n", dst));
-	assert(dst.point.x == 3);
-	assert(dst.list.length == 0);
-	assert(dst.map == ["k": 1]);
+	foreach (strict; [false, true])
+	{
+		YamlBuilder builder;
+		builder.strict = strict;
+		Data dst;
+		dst.map = ["k": 1];
+		assert(builder.deserialize(builder.parse("point: null\nlist: ~\nmap:\n"), dst));
+		assert(dst.point.x == 3);
+		assert(dst.list.length == 0);
+		assert(dst.map == ["k": 1]);
+		assert(deserializeForTest!PointClass("null", strict) is null);
+		assert(deserializeForTest!(SumType!(int, string))("null", strict) == SumType!(int, string)(0));
+		assert(deserializeForTest!(SumType!(int, string))("'a'", strict) == SumType!(int, string)("a"));
+		assert(deserializeForTest!int("1.5", strict) == 1);
+		assert(deserializeForTest!bool("1", strict));
+		assertThrown!Exception(deserializeForTest!Essential("null", strict));
+		// Tupleの余分な要素は無視する
+		assert(deserializeForTest!(Tuple!(int, string))("[1, 'a', 2]", strict) == tuple(1, "a"));
+		// インスタンスがあれば、クラスのメンバーに書き込む
+		auto obj = new PointClass;
+		assert(builder.deserialize(builder.parse("{x: 1}"), obj));
+		assert(obj.x == 1);
+	}
+	// 空の文書も値がないものとして扱う
 	assert(deserializeFromYamlString!Point("").x == 7);
 	assert(deserializeFromYamlString!(string[])("").length == 0);
-	assertThrown!Exception(deserializeFromYamlString!Essential("null"));
 	
-	// Tupleの余分な要素は無視する
-	assert(deserializeFromYamlString!(Tuple!(int, string))("[1, 'a', 2]") == tuple(1, "a"));
 	// 必要な種類と実際の種類がメッセージから分かる
-	assert(deserializeFromYamlString!Point("1").collectExceptionMsg
+	assert(deserializeForTest!Point("1", true).collectExceptionMsg
 		== "Cannot deserialize: mapping is required, but the value is integer");
+	assert(deserializeForTest!int("'a'", true).collectExceptionMsg
+		== "Cannot deserialize: integer or uinteger or floating is required, but the value is string");
 }
 
 // エイリアスは、参照先の値の種類で判定する
 @safe unittest
 {
+	import std.exception: assertThrown;
+	
 	static struct Data { int[] a; int[] b; }
 	
 	auto dat = deserializeFromYamlString!Data("a: &x [1, 2]\nb: *x\n");
 	assert(dat.b == [1, 2]);
-	Data dst;
-	assert(!deserializeFromYamlString("z: &x 1\nb: *x\n", dst));
+	assert(deserializeForTest!Data("a: &x [1, 2]\nb: *x\n", true).b == [1, 2]);
+	assert(deserializeForTest!Data("z: &x 1\nb: *x\n", false).b.length == 0);
+	assertThrown!Exception(deserializeForTest!Data("z: &x 1\nb: *x\n", true));
 }
