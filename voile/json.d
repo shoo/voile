@@ -12,6 +12,25 @@ import voile.munion;
 import voile.attr;
 
 
+// 参照先をシリアライズできるポインタかどうか
+private enum isDataPointer(T) = isPointer!T
+	&& !is(Unqual!(PointerTarget!T) == void) && !is(PointerTarget!T == function);
+
+// 参照がnullの場合は、メンバーも変換メソッドも使用できないため、事前に確かめる
+private bool isNullRef(T)(const auto ref T x)
+{
+	static if (is(T == class) || is(T == interface) || isPointer!T)
+		return x is null;
+	else
+		return false;
+}
+
+private JSONValue jsonOrNull(T)(auto ref T x)
+{
+	return isNullRef(x) ? JSONValue(null) : x.json;
+}
+
+
 /*******************************************************************************
  * JSONValueデータを得る
  */
@@ -111,7 +130,7 @@ if (!isSomeString!(T[]) && isArray!(T[]))
 	JSONValue v;
 	foreach (x; ary)
 	{
-		app.put(x.json);
+		app.put(jsonOrNull(x));
 	}
 	v.array = app.data;
 	return v;
@@ -180,7 +199,7 @@ if (isSomeString!Key && is(typeof({auto v = Value.init.json;})))
 	static if (is(Key: const string))
 	{
 		foreach (key, val; aa)
-			ret.object[key] = val.json;
+			ret.object[key] = jsonOrNull(val);
 	}
 	else
 	{
@@ -212,12 +231,12 @@ private void _setValue(T)(ref JSONValue v, ref string name, ref T val)
 {
 	if (v.type != JSONType.object || !v.object)
 	{
-		v = [name: val.json];
+		v = [name: jsonOrNull(val)];
 	}
 	else
 	{
 		auto x = v.object;
-		x[name] = val.json;
+		x[name] = jsonOrNull(val);
 		v = x;
 	}
 }
@@ -1086,6 +1105,9 @@ private JSONValue _serializeToJsonImpl(Types...)(in SumType!Types dat)
 		static if (hasValue!(typeof(_), Kind))
 		{
 			auto jv = _.serializeToJson();
+			// キーを追加すると、nullがオブジェクトに変わってしまう
+			if (isNullRef(_))
+				return jv;
 			static foreach (tag; getValues!(typeof(_), Kind))
 				jv[tag.key] = tag.value;
 			return jv;
@@ -1170,6 +1192,9 @@ private JSONValue _serializeToJsonImpl(Types...)(in TypeEnum!Types dat)
 		{
 		case tag:
 			auto ret = dat.get!tag.serializeToJson();
+			// キーを追加すると、nullがオブジェクトに変わってしまう
+			if (isNullRef(dat.get!tag))
+				return ret;
 			static if (isAggregateType!(TypeFromTag!(MU, tag)) && hasMultiObj)
 			{
 				static foreach (kind; _getKinds!(TypeFromTag!(MU, tag), uniqueKey!(MU, "_tag"), tag))
@@ -1374,12 +1399,20 @@ private JSONValue _serializeToJsonImpl(Types...)(in Tuple!Types dat) @trusted
 
 /*******************************************************************************
  * serialize data to JSON
+ * 
+ * クラス・インターフェースの参照とポインタが`null`の場合は、`json`プロパティを呼ばずに
+ * `null`を出力する。ポインタは参照先の値を出力する(`void*`と関数ポインタは非対応)。
+ * 循環した参照は検出しない。
  */
 JSONValue serializeToJson(T)(in T data)
 {
-	static if (isJSONizableRaw!T)
+	static if (isDataPointer!T)
 	{
-		return data.json;
+		return data is null ? JSONValue(null) : serializeToJson(*data);
+	}
+	else static if (isJSONizableRaw!T)
+	{
+		return jsonOrNull(data);
 	}
 	else static if (is(typeof(_serializeToJsonImpl(data)): JSONValue))
 	{
@@ -1403,6 +1436,8 @@ JSONValue serializeToJson(T)(in T data)
 	}
 	else
 	{
+		if (isNullRef(data))
+			return JSONValue(null);
 		JSONValue ret;
 		static foreach (memberIdx, member; T.tupleof)
 		{{
@@ -1426,7 +1461,7 @@ JSONValue serializeToJson(T)(in T data)
 						}
 						else static if (isJSONizableRaw!(typeof(member)))
 						{
-							ret[fieldName] = data.tupleof[memberIdx].json;
+							ret[fieldName] = jsonOrNull(data.tupleof[memberIdx]);
 						}
 						else
 						{
@@ -1450,7 +1485,7 @@ JSONValue serializeToJson(T)(in T data)
 					}
 					else static if (isJSONizableRaw!(typeof(member)))
 					{
-						ret[fieldName] = data.tupleof[memberIdx].json;
+						ret[fieldName] = jsonOrNull(data.tupleof[memberIdx]);
 					}
 					else
 					{
@@ -1910,10 +1945,25 @@ private void _deserializeFromJsonImpl(Types...)(ref Tuple!Types dst, in JSONValu
 
 /*******************************************************************************
  * deserialize data from JSON
+ * 
+ * クラスのインスタンスとポインタの参照先は生成しない。変換先が`null`の場合は、`null`のままとする。
+ * 先に生成しておくか、`@convBy`などの変換関数で生成すること。
+ * ただし、`json`プロパティのgetterとsetterを持つクラスは、引数のないコンストラクタで生成する。
+ * 入力が`null`の場合は、既にあるインスタンスを変更しない。
  */
 void deserializeFromJson(T)(ref T data, in JSONValue json)
 {
-	static if (isJSONizableRaw!T)
+	static if (isDataPointer!T)
+	{
+		// 参照先を書き換えられないポインタは、読み込みの対象外とする
+		static if (isMutable!(PointerTarget!T))
+		{
+			// nullは値がないことを表すため、参照先を変更しない
+			if (data !is null && !json.isNull)
+				deserializeFromJson(*data, json);
+		}
+	}
+	else static if (isJSONizableRaw!T)
 	{
 		cast(void)fromJson(json, data);
 	}
@@ -1955,6 +2005,12 @@ void deserializeFromJson(T)(ref T data, in JSONValue json)
 	}
 	else
 	{
+		static if (is(T == class) || is(T == interface))
+		{
+			// インスタンスは生成しない。また、入力がnullの場合は既にあるインスタンスを変更しない
+			if (data is null || json.isNull)
+				return;
+		}
 		static foreach (memberIdx, member; T.tupleof)
 		{{
 			static if (!hasIgnore!member)
@@ -2891,4 +2947,101 @@ void deserializeFromJwtString(T)(ref T data, const(char)[] jwt, const(char)[] ke
 	Dat dat3;
 	dat3.deserializeFromJwtString(testjwt, "testsecret");
 	assert(dat3 == dat);
+}
+
+// nullの参照とポインタは、jsonプロパティの有無によらずnullとして出力する
+@system unittest
+{
+	static interface Shape { }
+	static class Plain { int x = 5; }
+	static class Conv
+	{
+		int x = 5;
+		JSONValue json() const @property { return JSONValue(["x": x]); }
+		void json(in JSONValue v) @property { x = cast(int)v["x"].integer; }
+	}
+	@kind("k") static class KindClass { int x; }
+	static struct Node { int v; Node* next; }
+	static struct Data
+	{
+		Plain c;
+		Shape i;
+		Conv conv;
+		int* p;
+		Node* n;
+		SumType!(KindClass, int) st;
+		TypeEnum!(Plain, Conv) te;
+		@ignoreIf!(d => false) Conv conv2;
+	}
+	Data src;
+	src.te = Plain.init;
+	auto jv = serializeToJson(src);
+	static foreach (name; ["c", "i", "conv", "p", "n", "st", "te", "conv2"])
+		assert(jv[name].isNull, name);
+	assert(serializeToJson(Plain.init).isNull);
+	assert(serializeToJson(Conv.init).isNull);
+	assert(serializeToJson([Plain.init])[0].isNull);
+	assert(serializeToJson([Conv.init])[0].isNull);
+	assert(["a": Conv.init].json["a"].isNull);
+	jv.setValue("c", Conv.init);
+	assert(jv["c"].isNull);
+	jv = JSONValue(1);
+	jv.setValue("c", Conv.init);
+	assert(jv["c"].isNull);
+}
+
+// ポインタとクラスは、割り当て済みのインスタンスを読み書きする
+@system unittest
+{
+	static class Plain { int x = 5; }
+	static struct Node { int v; Node* next; }
+	static struct Data { Plain c; int* p; Node* n; const(int)* cp; int last; }
+	
+	static assert(!__traits(compiles, serializeToJson((void*).init)));
+	static assert(!__traits(compiles, serializeToJson((void function()).init)));
+	
+	auto src = Data(new Plain, new int(1), new Node(2, new Node(3)), new int(4), 6);
+	src.c.x = 7;
+	auto jv = serializeToJson(src);
+	assert(jv["p"].integer == 1);
+	assert(jv["cp"].integer == 4);
+	assert(jv["n"]["next"]["v"].integer == 3);
+	assert(jv["n"]["next"]["next"].isNull);
+	
+	// 割り当て済みのインスタンスへ、参照を変えずに読み込む
+	auto dst = Data(new Plain, new int, new Node(0, new Node), null, 0);
+	auto org = dst;
+	dst.deserializeFromJson(jv);
+	assert(dst.c is org.c && dst.p is org.p && dst.n is org.n);
+	assert(dst.c.x == 7);
+	assert(*dst.p == 1);
+	assert(dst.n.v == 2);
+	assert(dst.n.next.v == 3);
+	assert(dst.cp is null);
+	
+	// 変換先がnullの場合はnullのままとし、続きを読む
+	auto dst2 = deserializeFromJson!Data(jv);
+	assert(dst2 == Data(null, null, null, null, 6));
+	
+	// 入力がnullの場合は、既にあるインスタンスを変更しない
+	dst.deserializeFromJson(parseJSON(`{"c": null, "p": null, "n": null, "last": 8}`));
+	assert(dst.c is org.c && dst.p is org.p && dst.n is org.n);
+	assert(dst.c.x == 7);
+	assert(*dst.p == 1);
+	assert(dst.n.v == 2);
+	assert(dst.last == 8);
+}
+
+// jsonプロパティを持つクラスは、参照がnullの場合に生成する
+@system unittest
+{
+	static class Conv
+	{
+		int x = 5;
+		JSONValue json() const @property { return JSONValue(["x": x]); }
+		void json(in JSONValue v) @property { x = cast(int)v["x"].integer; }
+	}
+	static struct Data { Conv c; }
+	assert(deserializeFromJson!Data(parseJSON(`{"c": {"x": 9}}`)).c.x == 9);
+	assert(deserializeFromJson!Data(parseJSON(`{"c": null}`)).c is null);
 }
