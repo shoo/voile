@@ -1519,11 +1519,25 @@ protected:
 		import std.algorithm : sort;
 		import std.array : appender, array, replace;
 		import std.conv : text;
+		import std.functional : toDelegate;
 		import std.uni : icmp;
 		import etc.c.curl : CurlError;
 		
 		Response res;
 		auto content = appender!(immutable(ubyte)[])();
+		// 残ったコールバックがクライアントを参照し続けると、GCで破棄されないため解除する
+		scope (exit)
+		{
+			// `null` では、渡された `HTTP` を後で直接使用したときに異常終了するため、代わりに設定する
+			// ラムダはコンテキストとしてクライアントを参照することがあるため、static関数とする
+			static size_t _discard(ubyte[] dat) @safe
+			{
+				return dat.length;
+			}
+			_http.onReceive           = toDelegate(&_discard);
+			_http.onReceiveHeader     = null;
+			_http.onReceiveStatusLine = null;
+		}
 		_http.url = req.url;
 		_http.onReceiveStatusLine = (HTTP.StatusLine status)
 		{
@@ -3412,4 +3426,70 @@ auto createHttpMockServer()()
 	
 	// 接続が残った状態で破棄できる
 	destroy(client);
+}
+
+// 実行した後のクライアントも、参照がなくなればGCで破棄される
+@system unittest
+{
+	import core.atomic : atomicLoad, atomicOp, atomicStore;
+	import core.memory : GC;
+	import core.thread : Thread;
+	static shared int destroyed;
+	static class Client: HttpClientCurl!()
+	{
+		~this()
+		{
+			atomicOp!"+="(destroyed, 1);
+		}
+	}
+	auto server = createHttpMockServer();
+	scope (exit)
+		server.close();
+	
+	void check(bool withHandler)
+	{
+		enum count = 20;
+		foreach (i; 0 .. count)
+			server.addResponse("a");
+		atomicStore(destroyed, 0);
+		// スタックに残る参照の影響を避けるため、別のスレッドで生成して手放す
+		auto worker = new Thread(
+		{
+			foreach (i; 0 .. count)
+			{
+				auto client = new Client;
+				client.setProxy("");
+				client.url = server.url;
+				if (withHandler)
+					client.setResponseChunkHandler((chunk) => true);
+				client.perform();
+			}
+		});
+		worker.start();
+		worker.join();
+		GC.collect();
+		// GCは無関係な値を参照とみなすことがあるため、すべての破棄は求めない
+		assert(atomicLoad(destroyed) > 0);
+	}
+	check(false);
+	check(true);
+}
+
+// 渡したHTTPは、クライアントで実行した後に直接使用できる
+@system unittest
+{
+	import std.net.curl : HTTP;
+	auto server = createHttpMockServer();
+	scope (exit)
+		server.close();
+	server.addResponse("a");
+	server.addResponse("b");
+	auto handle = HTTP();
+	auto client = createHttpClient(handle);
+	client.setProxy("");
+	client.url = server.url;
+	assert(client.performGet!string() == "a");
+	handle.perform();
+	assert(handle.statusLine.code == 200);
+	assert(server.getRequests.length == 2);
 }
