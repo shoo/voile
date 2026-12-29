@@ -2280,10 +2280,14 @@ public:
 						expectKey = true;
 						expectComma = false;
 						tailingComma = true;
-						trailingCommentCheck(currValue);
-						obj.append(currKey, currValue);
-						currKey = JsonValue.JsonKey.init;
-						currValue = undefinedValue();
+						// 改行で確定した値は追加済み。以降のコメントは次の値に付ける
+						if (currValue.type != JsonValue.Type.undefined)
+						{
+							trailingCommentCheck(currValue);
+							obj.append(currKey, currValue);
+							currKey = JsonValue.JsonKey.init;
+							currValue = undefinedValue();
+						}
 					}
 					else
 					{
@@ -2530,9 +2534,13 @@ public:
 						expectValue = true;
 						expectComma = false;
 						tailingComma = true;
-						trailingCommentCheck(currValue);
-						ary ~= currValue;
-						currValue = undefinedValue();
+						// 改行で確定した値は追加済み。以降のコメントは次の値に付ける
+						if (currValue.type != JsonValue.Type.undefined)
+						{
+							trailingCommentCheck(currValue);
+							ary ~= currValue;
+							currValue = undefinedValue();
+						}
 					}
 					else
 					{
@@ -5615,6 +5623,48 @@ T deserializeFromJsonString(T)(in char[] src) @safe
 	assert(jv.getValue!int("y") == 8);
 }
 
+// 値とカンマの間に改行があっても、余分な要素を作らない
+@system unittest
+{
+	import std.exception: assertThrown;
+	foreach (strict; [false, true])
+	{
+		Json5Builder builder;
+		builder.strict = strict;
+		void check(string expected, string[] sources...)
+		{
+			foreach (src; sources)
+				assert(builder.parse(src).toStdJson() == builder.parse(expected).toStdJson(), src);
+		}
+		check("[1,2]", "[1\n,2]", "[1\r\n,2]", "[1\n\n\t,\n2]", "[1 // a\n,2]", "[1 /*a*/\n,2]",
+			"[1\n// a\n,2]", "[1\n/*a*/,2]", "[1\n, // a\n2]", "[1 // a\n, // b\n2]");
+		check("[1]", "[1\n]", "[1\n,]", "[1\n/*a*/,\n]");
+		check("[[1],{x:1},'s',null]", "[[1\n]\n,{x:1\n}\n,'s'\n,null\n]");
+		check("{a:1,b:2}", "{a:1\n,b:2}", "{a:1\r\n,b:2}", "{a:1\n\n\t,\nb:2}", "{a:1 // a\n,b:2}",
+			"{a:1\n// a\n,b:2}", "{a:1\n/*a*/,b:2}", "{a:1\n, // a\nb:2}");
+		check("{a:1}", "{a:1\n}", "{a:1\n,}");
+		check("{a:{x:1},b:[1],c:3}", "{a:{x:1\n}\n,b:[1\n]\n,c:3}");
+		
+		foreach (src; ["[1\n2]", "[1\n,,2]", "[\n,1]", "{a:1\nb:2}", "{a:1\n,,b:2}", "{\n,a:1}"])
+			assertThrown!Exception(builder.parse(src), src);
+		
+		// 改行で値が確定するため、改行より後のコメントは次の要素に付く
+		auto jv = builder.parse("[1 // a\n/*b*/, // c\n2]");
+		assert(jv.asArray.length == 2);
+		assert(jv.asArray[0].getCommentLength == 1);
+		assert(jv.asArray[0].asTrailingComment(0) == " a");
+		assert(jv.asArray[1].getCommentLength == 2);
+		assert(jv.asArray[1].asBlockComment(0)[0] == "b");
+		assert(jv.asArray[1].asLineComment(1) == " c");
+		jv = builder.parse("{a:1 // a\n/*b*/, // c\nb:2}");
+		assert(jv.asObject.length == 2);
+		assert(jv.asObject[0].value.getCommentLength == 1);
+		assert(jv.asObject[0].value.asTrailingComment(0) == " a");
+		assert(jv.asObject[1].value.getCommentLength == 2);
+		assert(jv.asObject[1].value.asBlockComment(0)[0] == "b");
+		assert(jv.asObject[1].value.asLineComment(1) == " c");
+	}
+}
 version (unittest)
 {
 	// strictの有無を指定してデシリアライズする
