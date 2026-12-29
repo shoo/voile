@@ -740,6 +740,17 @@ private:
 		enum idx = staticIndexOf!(JsonString, JsonType.Types);
 		return __traits(getMember, _instance, "storage").tupleof[idx].value;
 	}
+	// _reqで始まるメソッドは値の種類を確かめず、種類が違うと別の値の領域を読んでしまう。
+	// デシリアライズでは、要素やメンバーを読む前に必ずこのメソッドで確認する。
+	// nullとundefinedは「値なし」とし、falseを返す。
+	bool _hasContents(Type expected) const @safe
+	{
+		if (type == Type.nullfied || type == Type.undefined)
+			return false;
+		enforce(type == expected,
+			format("Cannot deserialize: %s is required, but the value is %s", expected, type));
+		return true;
+	}
 	void _assignInst(T)(T v) @trusted
 	{
 		_instance = v;
@@ -3814,6 +3825,14 @@ public:
 	 *   - toJson/fromJson methods, where fromJson is a static method
 	 *   - toBinary/fromBinary methods, where fromBinary is a static method
 	 *   - toRepresentation/fromRepresentation methods, where fromRepresentation is a static method
+	 * 
+	 * If the kind of the value does not match the destination type, it is handled as follows.
+	 * 
+	 * - An array requires an array value, and an associative array and an aggregate type require
+	 *   an object value. Otherwise, an exception is thrown. However, `null` and `undefined` are
+	 *   treated as having no value: an array becomes empty, and the others are left unchanged.
+	 * - A Tuple requires an array value with enough elements. Otherwise, an exception is thrown.
+	 * - The overload that returns `bool` returns `false` instead of throwing an exception.
 	 */
 	void deserializeImpl(T)(in JsonValue src, ref T dst) @safe
 	{
@@ -3838,14 +3857,21 @@ public:
 		else static if (isArray!T)
 		{
 			// 配列
-			dst.length = src._reqArray.length;
-			foreach (i, ref e; src._reqArray)
-				deserializeImpl(e, dst[i]);
+			if (src._hasContents(JsonType.array))
+			{
+				dst.length = src._reqArray.length;
+				foreach (i, ref e; src._reqArray)
+					deserializeImpl(e, dst[i]);
+			}
+			else
+			{
+				dst.length = 0;
+			}
 		}
 		else static if (isAssociativeArray!T)
 		{
 			// 連想配列
-			foreach (ref e; src._reqObj.byKeyValue)
+			if (src._hasContents(JsonType.object)) foreach (ref e; src._reqObj.byKeyValue)
 			{
 				ValueType!T value;
 				deserializeImpl(e.value, value);
@@ -3854,9 +3880,11 @@ public:
 		}
 		else static if (isTuple!T)
 		{
+			enforce(src._hasContents(JsonType.array) && src._reqArray.length >= dst.length,
+				format("Cannot deserialize: An array of %d or more elements is required", dst.length));
 			auto ary = src._reqArray;
 			static foreach (idx; 0..dst.length)
-				deserialize(ary[idx], dst[idx]);
+				deserializeImpl(ary[idx], dst[idx]);
 		}
 		else static if (isSumType!T)
 		{
@@ -3946,7 +3974,9 @@ public:
 					{
 						foreach (kind; kinds)
 						{
-							if (e.key.value[] == kind.key && e.value._reqStr[] == kind.value)
+							if (e.key.value[] == kind.key
+							 && e.value.type == JsonType.string
+							 && e.value._reqStr[] == kind.value)
 							{
 								kindIdx = i;
 								break;
@@ -4022,7 +4052,7 @@ public:
 						bool isIgnored = getPredIgnoreIf!(m, const(T), const(JsonValue))(dst, src);
 					else
 						enum isIgnored = false;
-					if (!isIgnored) foreach (ref e; src._reqObj.byKeyValue)
+					if (!isIgnored && src._hasContents(JsonType.object)) foreach (ref e; src._reqObj.byKeyValue)
 					{
 						static if (hasName!m)
 							enum memberName = getName!m;
@@ -5518,3 +5548,73 @@ T deserializeFromJsonString(T)(in char[] src) @safe
 	assert(jv.getValue!int("y") == 8);
 }
 
+// 種類の異なる値をデシリアライズすると、異常終了せずに例外またはfalseになる
+@safe unittest
+{
+	import std.exception: assertThrown;
+	import std.typecons: Tuple;
+	
+	static struct Point { int x = 7; }
+	static struct Data(T) { T m; }
+	
+	void checkNg(T)(string[] values...)
+	{
+		foreach (v; values)
+		{
+			immutable src = "{m: " ~ v ~ "}";
+			Data!T dst;
+			assert(!deserializeFromJsonString(src, dst), src);
+			assertThrown!Exception(deserializeFromJsonString!(Data!T)(src), src);
+		}
+	}
+	checkNg!Point("1", "1.5", "true", "'a'", "''", "[]", "[1]");
+	checkNg!(string[])("1", "1.5", "true", "'a'", "''", "{}", "{x: 1}");
+	checkNg!(int[string])("1", "1.5", "true", "'a'", "''", "[]", "[1]");
+	checkNg!(Tuple!(int, string))("1", "1.5", "true", "'a'", "''", "{}", "{x: 1, y: 2}", "null", "[]", "[1]");
+	// 入れ子の要素の種類が異なる場合
+	checkNg!(Point[])("[{x: 1}, 1]");
+	checkNg!(int[][string])("{a: [1], b: 1}");
+	checkNg!(Tuple!(int, Point))("[1, 2]");
+}
+
+// nullと空の文書は、種類の誤りではなく「値なし」として扱う
+@safe unittest
+{
+	import std.exception: assertThrown, collectExceptionMsg;
+	import std.typecons: Tuple, tuple;
+	
+	static struct Point { int x = 7; }
+	static struct Data
+	{
+		Point point = Point(3);
+		string[] list = ["a"];
+		int[string] map;
+	}
+	static struct Essential { @essential int x; }
+	
+	Data dst;
+	dst.map = ["k": 1];
+	assert(deserializeFromJsonString("{point: null, list: null, map: null}", dst));
+	assert(dst.point.x == 3);
+	assert(dst.list.length == 0);
+	assert(dst.map == ["k": 1]);
+	assert(deserializeFromJsonString!Point("").x == 7);
+	assert(deserializeFromJsonString!(string[])("").length == 0);
+	assertThrown!Exception(deserializeFromJsonString!Essential("null"));
+	
+	// Tupleの余分な要素は無視する
+	assert(deserializeFromJsonString!(Tuple!(int, string))("[1, 'a', 2]") == tuple(1, "a"));
+	// 必要な種類と実際の種類がメッセージから分かる
+	assert(deserializeFromJsonString!Point("1").collectExceptionMsg
+		== "Cannot deserialize: object is required, but the value is integer");
+}
+
+// @kindのキーの値が文字列でない場合は、SumTypeの判別に使用しない
+@safe unittest
+{
+	@kind("a") static struct KindA { int a; }
+	static struct KindB { SumType!(KindA, int[string]) m; }
+	
+	auto dat = deserializeFromJsonString!KindB(`{m: {"$type": 1}}`);
+	assert(dat.m.match!((int[string] v) => v == ["$type": 1], _ => false));
+}

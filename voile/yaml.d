@@ -1068,6 +1068,17 @@ private:
 		enum idx = staticIndexOf!(YamlString, YamlType.Types);
 		return __traits(getMember, _instance, "storage").tupleof[idx].value;
 	}
+	// _reqで始まるメソッドは値の種類を確かめず、種類が違うと別の値の領域を読んでしまう。
+	// デシリアライズでは、要素やメンバーを読む前に必ずこのメソッドで確認する。
+	// nullとundefinedは「値なし」とし、falseを返す。
+	bool _hasContents(Type expected) const @safe
+	{
+		if (type == Type.nullfied || type == Type.undefined)
+			return false;
+		enforce(type == expected,
+			format("Cannot deserialize: %s is required, but the value is %s", expected, type));
+		return true;
+	}
 	void _assignInst(T)(T v) @trusted
 	{
 		_instance = v;
@@ -6233,6 +6244,15 @@ public:
 	 *     - `@name`属性: キー名としてその値を使う
 	 *     - `@converter`/`@convBy`属性: 指定した変換関数を使う
 	 *     - `@essential`属性: 対応するキーが見つからない場合は例外を投げる
+	 * 
+	 * 値の種類が変換先の型と合わない場合は、次のように扱う。
+	 * 
+	 * - 配列・連想配列・構造体・クラスに、それぞれシーケンス・マッピング・マッピング以外の
+	 *   値を与えると、例外を投げる。ただし`null`と`undefined`は値がないものとして扱い、
+	 *   配列は空にし、それ以外は変更しない。
+	 * - `Tuple`にシーケンス以外の値を与えるか、要素が足りない場合は、例外を投げる。
+	 * - `bool`を返すオーバーロードは、例外を投げずに`false`を返す。
+	 * 
 	 * Params:
 	 *      src = デシリアライズ元の値
 	 *      dst = デシリアライズ先(出力引数)
@@ -6258,14 +6278,21 @@ public:
 		else static if (isArray!T)
 		{
 			// 配列
-			dst.length = src.dereference()._reqSeq.length;
-			foreach (i, ref e; src.dereference()._reqSeq)
-				deserializeImpl(e, dst[i]);
+			if (src.dereference()._hasContents(YamlType.sequence))
+			{
+				dst.length = src.dereference()._reqSeq.length;
+				foreach (i, ref e; src.dereference()._reqSeq)
+					deserializeImpl(e, dst[i]);
+			}
+			else
+			{
+				dst.length = 0;
+			}
 		}
 		else static if (isAssociativeArray!T)
 		{
 			// 連想配列
-			foreach (ref e; src.dereference()._reqMap.byKeyValue)
+			if (src.dereference()._hasContents(YamlType.mapping)) foreach (ref e; src.dereference()._reqMap.byKeyValue)
 			{
 				ValueType!T val;
 				deserializeImpl(e.value, val);
@@ -6274,6 +6301,9 @@ public:
 		}
 		else static if (isTuple!T)
 		{
+			enforce(src.dereference()._hasContents(YamlType.sequence)
+			 && src.dereference()._reqSeq.length >= dst.length,
+				format("Cannot deserialize: A sequence of %d or more elements is required", dst.length));
 			auto ary = src.dereference()._reqSeq;
 			static foreach (idx; 0..dst.length)
 				deserializeImpl(ary[idx], dst[idx]);
@@ -6441,7 +6471,8 @@ public:
 						bool isIgnored = getPredIgnoreIf!(m, const(T), const(YamlValue))(dst, src);
 					else
 						enum isIgnored = false;
-					if (!isIgnored) foreach (ref e; src.dereference()._reqMap.byKeyValue)
+					if (!isIgnored
+					 && src.dereference()._hasContents(YamlType.mapping)) foreach (ref e; src.dereference()._reqMap.byKeyValue)
 					{
 						static if (hasName!m)
 							enum memberName = getName!m;
@@ -11342,4 +11373,76 @@ stVal2: 16
 	assert(dat2.s == "");
 	assert(dat2.ary.length == 0);
 	assert(dat2.aa.length == 0);
+}
+
+// 種類の異なる値をデシリアライズすると、異常終了せずに例外またはfalseになる
+@safe unittest
+{
+	import std.exception: assertThrown;
+	import std.typecons: Tuple;
+	
+	static struct Point { int x = 7; }
+	static struct Data(T) { T m; }
+	
+	void checkNg(T)(string[] values...)
+	{
+		foreach (v; values)
+		{
+			immutable src = "m: " ~ v;
+			Data!T dst;
+			assert(!deserializeFromYamlString(src, dst), src);
+			assertThrown!Exception(deserializeFromYamlString!(Data!T)(src), src);
+		}
+	}
+	checkNg!Point("1", "1.5", "true", "'a'", "''", "[]", "[1]");
+	checkNg!(string[])("1", "1.5", "true", "'a'", "''", "{}", "{x: 1}");
+	checkNg!(int[string])("1", "1.5", "true", "'a'", "''", "[]", "[1]");
+	checkNg!(Tuple!(int, string))("1", "1.5", "true", "'a'", "''", "{}", "{x: 1, y: 2}", "null", "[]", "[1]");
+	// 入れ子の要素の種類が異なる場合
+	checkNg!(Point[])("[{x: 1}, 1]");
+	checkNg!(int[][string])("{a: [1], b: 1}");
+	checkNg!(Tuple!(int, Point))("[1, 2]");
+}
+
+// nullと空の文書は、種類の誤りではなく「値なし」として扱う
+@safe unittest
+{
+	import std.exception: assertThrown, collectExceptionMsg;
+	import std.typecons: Tuple, tuple;
+	
+	static struct Point { int x = 7; }
+	static struct Data
+	{
+		Point point = Point(3);
+		string[] list = ["a"];
+		int[string] map;
+	}
+	static struct Essential { @essential int x; }
+	
+	Data dst;
+	dst.map = ["k": 1];
+	assert(deserializeFromYamlString("point: null\nlist: ~\nmap:\n", dst));
+	assert(dst.point.x == 3);
+	assert(dst.list.length == 0);
+	assert(dst.map == ["k": 1]);
+	assert(deserializeFromYamlString!Point("").x == 7);
+	assert(deserializeFromYamlString!(string[])("").length == 0);
+	assertThrown!Exception(deserializeFromYamlString!Essential("null"));
+	
+	// Tupleの余分な要素は無視する
+	assert(deserializeFromYamlString!(Tuple!(int, string))("[1, 'a', 2]") == tuple(1, "a"));
+	// 必要な種類と実際の種類がメッセージから分かる
+	assert(deserializeFromYamlString!Point("1").collectExceptionMsg
+		== "Cannot deserialize: mapping is required, but the value is integer");
+}
+
+// エイリアスは、参照先の値の種類で判定する
+@safe unittest
+{
+	static struct Data { int[] a; int[] b; }
+	
+	auto dat = deserializeFromYamlString!Data("a: &x [1, 2]\nb: *x\n");
+	assert(dat.b == [1, 2]);
+	Data dst;
+	assert(!deserializeFromYamlString("z: &x 1\nb: *x\n", dst));
 }
