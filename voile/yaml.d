@@ -6272,6 +6272,8 @@ public:
 	 *   連想配列、集約型、`Tuple`の足りない要素は変更しない。
 	 * - `true`: 例外を投げる。`bool`を返すオーバーロードは、代わりに`false`を返す。
 	 * 
+	 * バイナリ型に与えたBase64URLの文字列が正しくない場合も同じで、既定では空にする。
+	 * 
 	 * `null`と`undefined`は値がないものとして扱い、`Tuple`を除いて種類の誤りとしない。
 	 * クラスのインスタンスは生成しない。変換先の参照が`null`の場合は、`null`のままとするか、
 	 * `strict`が`true`なら例外を投げる。先に生成しておくか、`fromYaml`を定義すること。
@@ -6282,7 +6284,7 @@ public:
 	 */
 	void deserializeImpl(T)(in YamlValue src, ref T dst) @safe
 	{
-		import std.base64: Base64URLNoPadding;
+		import voile.misc: decodeBase64URL;
 		alias U = Unqual!T;
 		static if (is(U == YamlValue))
 			dst = deepCopy(src);
@@ -6310,7 +6312,9 @@ public:
 		else static if (isBinary!T)
 		{
 			src.dereference()._hasContents(strict, YamlType.string);
-			dst = Base64URLNoPadding.decode(src.get!string);
+			immutable(ubyte)[] bin;
+			decodeBase64URL(src.get!string, bin, strict);
+			dst = bin;
 		}
 		else static if (is(T == typeof(null)))
 			dst = null;
@@ -11003,6 +11007,26 @@ T deserializeFromYamlString(T)(in char[] src) @safe
 	auto v = builder.serialize(src);
 	auto dst = builder.deserialize!Data(v);
 	assert(dst == src);
+}
+
+// 不正なBase64URLの文字列は、既定では空にし、strictでは例外を投げる
+@safe unittest
+{
+	import std.base64: Base64Exception;
+	import std.exception: assertThrown;
+	alias Binary = immutable(ubyte)[];
+	foreach (src; ["A", "AAAAA", `AA\0A`, "A?", "AA=="])
+	{
+		YamlBuilder builder;
+		auto v = builder.parse(`"` ~ src ~ `"`);
+		Binary dst = [1];
+		builder.deserializeImpl(v, dst);
+		assert(dst.length == 0, src);
+		assert(builder.deserialize(v, dst), src);
+		builder.strict = true;
+		assertThrown!Base64Exception(builder.deserializeImpl(v, dst), src);
+		assert(!builder.deserialize(v, dst), src);
+	}
 }
 
 // toYaml/fromYamlフックが定義されている型は往復でそちらが使われる

@@ -3841,6 +3841,9 @@ public:
 	 *   and missing elements of a Tuple are left unchanged.
 	 * - `true`: An exception is thrown. The overload that returns `bool` returns `false` instead.
 	 * 
+	 * A malformed Base64URL string for binary data also depends on `strict`. By default, the binary
+	 * becomes empty, and a type with `fromBinary` or `fromRepresentation` is left unchanged.
+	 * 
 	 * `null` and `undefined` are treated as having no value, which is not a mismatch except for a Tuple.
 	 * An instance of a class is not created automatically. If the destination reference is null, it is
 	 * left null, or an exception is thrown when `strict` is `true`. Create the instance beforehand,
@@ -3848,7 +3851,7 @@ public:
 	 */
 	void deserializeImpl(T)(in JsonValue src, ref T dst) @safe
 	{
-		import std.base64;
+		import voile.misc: decodeBase64URL;
 		alias U = Unqual!T;
 		static if (is(U == JsonValue))
 			dst = deepCopy(src);
@@ -3878,7 +3881,9 @@ public:
 		else static if (isBinary!T)
 		{
 			src._hasContents(strict, JsonType.string);
-			dst = Base64URLNoPadding.decode(src.get!string);
+			immutable(ubyte)[] bin;
+			decodeBase64URL(src.get!string, bin, strict);
+			dst = bin;
 		}
 		else static if (is(T == typeof(null)))
 			dst = null;
@@ -4068,9 +4073,17 @@ public:
 		else static if (isAggregateType!T && hasConvertJsonMethodC!T)
 			dst = T.fromJson(src.toStdJson());
 		else static if (isAggregateType!T && hasConvertJsonBinaryMethodA!T)
-			dst = T.fromBinary(Base64URLNoPadding.decode(src.get!string));
+		{
+			immutable(ubyte)[] bin;
+			if (decodeBase64URL(src.get!string, bin, strict))
+				dst = T.fromBinary(bin);
+		}
 		else static if (isAggregateType!T && hasConvertJsonBinaryMethodB!T)
-			dst = T.fromRepresentation(Base64URLNoPadding.decode(src.get!string));
+		{
+			immutable(ubyte)[] bin;
+			if (decodeBase64URL(src.get!string, bin, strict))
+				dst = T.fromRepresentation(bin);
+		}
 		else static if (isAggregateType!T && hasConvertJsonBinaryMethodC!T)
 			dst = T.fromRepresentation(src.get!string);
 		else static if (isAggregateType!T)
@@ -5664,6 +5677,59 @@ version (unittest)
 	}
 }
 
+// 不正なBase64URLの文字列は、既定では規定値とし、strictでは例外またはfalseになる
+@safe unittest
+{
+	import std.base64: Base64Exception;
+	import std.exception: assertThrown;
+	
+	static struct ViaBinary
+	{
+		size_t len = 100;
+		immutable(ubyte)[] toBinary() const @safe => new immutable(ubyte)[len];
+		static ViaBinary fromBinary(immutable(ubyte)[] bin) @safe => ViaBinary(bin.length);
+	}
+	static struct ViaRepresentation
+	{
+		size_t len = 100;
+		immutable(ubyte)[] toRepresentation() const @safe => new immutable(ubyte)[len];
+		static ViaRepresentation fromRepresentation(immutable(ubyte)[] bin) @safe
+			=> ViaRepresentation(bin.length);
+	}
+	static assert(hasConvertJsonBinaryMethodA!ViaBinary);
+	static assert(hasConvertJsonBinaryMethodB!ViaRepresentation);
+	static struct Data
+	{
+		immutable(ubyte)[] bin = [1];
+		ViaBinary via;
+		ViaRepresentation rep;
+	}
+	
+	foreach (v; ["'A'", "'AAAAA'", `'AA\u0000A'`, "'A?'", "'AA=='"])
+	{
+		foreach (name; ["bin", "via", "rep"])
+		{
+			immutable src = "{" ~ name ~ ": " ~ v ~ "}";
+			Data expected;
+			if (name == "bin")
+				expected.bin = null;
+			assert(deserializeForTest!Data(src, false) == expected, src);
+			assertThrown!Base64Exception(deserializeForTest!Data(src, true), src);
+			
+			Json5Builder builder;
+			Data dst;
+			assert(builder.deserialize(builder.parse(src), dst), src);
+			builder.strict = true;
+			assert(!builder.deserialize(builder.parse(src), dst), src);
+		}
+	}
+	// 正しい文字列は、strictによらず変換できる
+	foreach (strict; [false, true])
+	{
+		immutable src = "{bin: 'AQID', via: 'AQI', rep: ''}";
+		assert(deserializeForTest!Data(src, strict) == Data([1, 2, 3], ViaBinary(2), ViaRepresentation(0)));
+	}
+}
 // strictでも、変換できる値と、値がないことを表すnullは例外にしない
 @safe unittest
 {

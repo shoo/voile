@@ -1,4 +1,4 @@
-﻿/*******************************************************************************
+/*******************************************************************************
  * 便利関数
  */
 module voile.misc;
@@ -852,6 +852,100 @@ do
 				g
 					h
 		>`);
+}
+
+/*******************************************************************************
+ * パディング無しのBase64URLの文字列を検査してから復号する
+ * 
+ * `std.base64` はパディング無しの場合に長さを検査せず、不正な長さでは範囲外を読み書きする。
+ * 外部から受け取った文字列は `Base64URLNoPadding.decode` へ直接渡さず、必ずこの関数を使用すること。
+ * 
+ * Params:
+ *      src = Base64URLの文字列
+ * Returns:
+ *      復号したデータ
+ * Throws:
+ *      Base64Exception = 長さまたは文字が正しくない場合
+ */
+package ubyte[] decodeBase64URL(in char[] src) @safe pure
+{
+	import std.base64: Base64URLNoPadding, Base64Exception;
+	import std.exception: enforce;
+	import std.string: representation;
+	enforce(src.length % 4 != 1, new Base64Exception("Invalid length of encoded data"));
+	// NUL文字はstd.base64の内部でパディングとして扱われ、誤った長さの結果になる
+	enforce(!src.representation.canFind(0), new Base64Exception("Invalid character: NUL"));
+	return Base64URLNoPadding.decode(src);
+}
+
+/*******************************************************************************
+ * パディング無しのBase64URLの文字列を、不正な場合の動作を指定して復号する
+ * 
+ * Params:
+ *      src    = Base64URLの文字列
+ *      dst    = 復号したデータ。復号できない場合は空になる
+ *      strict = `true` の場合は、復号できないときに例外を投げる
+ * Returns:
+ *      復号できた場合は `true`
+ * Throws:
+ *      Base64Exception = `strict` が `true` で、長さまたは文字が正しくない場合
+ */
+package bool decodeBase64URL(in char[] src, out immutable(ubyte)[] dst, bool strict) @safe pure
+{
+	import std.base64: Base64Exception;
+	try
+		dst = decodeBase64URL(src);
+	catch (Base64Exception e)
+	{
+		if (strict)
+			throw e;
+		return false;
+	}
+	return true;
+}
+
+// 長さが正しければ復号でき、不正な長さは後ろに有効な文字が続いていても例外になる
+@safe unittest
+{
+	import std.base64: Base64URLNoPadding, Base64Exception;
+	import std.exception: assertThrown;
+	static immutable string text = "AAAAAAAAAAAA";
+	foreach (len; 0 .. 10)
+	{
+		if (len % 4 == 1)
+			assertThrown!Base64Exception(decodeBase64URL(text[0 .. len]));
+		else
+			assert(decodeBase64URL(text[0 .. len]) == new ubyte[Base64URLNoPadding.decodeLength(len)]);
+	}
+	foreach (len; 0 .. 10)
+	{
+		auto data = new ubyte[len];
+		foreach (i, ref e; data)
+			e = cast(ubyte)(0xFF - i);
+		assert(decodeBase64URL(Base64URLNoPadding.encode(data)) == data);
+	}
+}
+
+// 使えない文字は例外になる
+@safe unittest
+{
+	import std.base64: Base64Exception;
+	import std.exception: assertThrown;
+	foreach (src; ["AA\0A", "\0\0", "AAAA\0A", "A?", "AA==", "A+", "A/", "\xFF\xFE"])
+		assertThrown!Base64Exception(decodeBase64URL(src), src);
+}
+
+// strictで、復号できない場合の動作が変わる
+@safe unittest
+{
+	import std.base64: Base64Exception;
+	import std.exception: assertThrown;
+	immutable(ubyte)[] dst = [1];
+	assert(decodeBase64URL("AQID", dst, true));
+	assert(dst == [1, 2, 3]);
+	assert(!decodeBase64URL("AQIDB", dst, false));
+	assert(dst.length == 0);
+	assertThrown!Base64Exception(decodeBase64URL("AQIDB", dst, true));
 }
 
 import std.stdio: File;
