@@ -40,7 +40,7 @@ import std.traits     : isIntegral, isFloatingPoint, isSomeString, isArray,
                         hasElaborateAssign, hasElaborateCopyConstructor,
                         hasElaborateMove, hasElaborateDestructor, hasNested,
                         ReturnType, TemplateArgsOf, lvalueOf, hasUDA, getUDAs,
-                        isPointer;
+                        isPointer, PointerTarget, isMutable;
 import std.typecons   : Nullable, nullable, Tuple, isTuple;
 import std.sumtype    : SumType, match, isSumType;
 import std.utf        : encode;
@@ -715,6 +715,8 @@ template isSerializable(T)
 		enum isSerializable = true;
 	else static if (isSerializableTuple!T)
 		enum isSerializable = true;
+	else static if (isPointer!T)
+		enum isSerializable = isAggregateType!(PointerTarget!T) || isSerializable!(PointerTarget!T);
 	else static if (isAggregateType!T && !isSumType!T && !isInstanceOf!(Tuple, T))
 		enum isSerializable = () {
 			bool ret = true;
@@ -5945,6 +5947,7 @@ public:
 	 * - `Tuple` - シーケンスに変換し、再帰的にシリアライズ
 	 * - `SumType` - 集約型バリアントは`@kind`属性のキー・値をマッピング先頭に
 	 *   追加してから判別に用いる。それ以外はそのままシリアライズする
+	 * - ポインタ - 参照先の値をシリアライズする(`void*`と関数ポインタは非対応)
 	 * - 集約型(struct/class/union): 以下のいずれかの条件を満たすもの
 	 *   - `toYaml`/`fromYaml`メンバーを持つ(`toYaml`はビルダー引数の有無を問わない)
 	 *   - 単純な公開メンバー変数で構成される
@@ -5956,6 +5959,10 @@ public:
 	 *     - フォーマット属性(`comment`/`scalarStyle`/`integralFormat`/
 	 *       `floatingPointFormat`/`arrayFormat`/`mappingFormat`/`keyStyle`/
 	 *       `anchor`/`tag`)が付与されていればそれを出力に反映する
+	 * 
+	 * クラス・インターフェースの参照とポインタが`null`の場合は、`toYaml`などを呼ばずに
+	 * `null`を出力する。循環した参照は検出しない。
+	 * 
 	 * Params:
 	 *      src = シリアライズ対象の値
 	 * Returns:
@@ -5965,6 +5972,12 @@ public:
 	{
 		import std.base64: Base64URLNoPadding;
 		alias U = Unqual!T;
+		static if (is(T == class) || is(T == interface))
+		{
+			// 参照がnullの場合は、メンバーも変換メソッドも使用できない
+			if (src is null)
+				return make(null);
+		}
 		static if (is(U == YamlValue))
 			return deepCopy(src);
 		else static if (isSomeString!T)
@@ -6013,7 +6026,8 @@ public:
 					{
 						auto obj = serialize(e);
 						enum kd = getKind!(typeof(e));
-						obj.asMapping.value.prepend(YamlKey(allocStr(kd.key)), make(kd.value));
+						if (obj.type == YamlType.mapping)
+							obj.asMapping.value.prepend(YamlKey(allocStr(kd.key)), make(kd.value));
 						return obj;
 					}
 					else
@@ -6023,6 +6037,8 @@ public:
 				}
 			);
 		}
+		else static if (isPointer!T && isSerializable!T)
+			return src is null ? make(null) : serialize(*src);
 		else static if (isAggregateType!T && hasConvertYamlMethodA!T)
 			return src.toYaml(this);
 		else static if (isAggregateType!T && hasConvertYamlMethodB!T)
@@ -6109,10 +6125,13 @@ public:
 						}
 						else static if (isAggregateType!E && hasAttrYamlMappingFormat!e)
 						{
-							assert(val.type == YamlType.mapping);
-							val.asMapping.style         = getAttrYamlMappingFormat!e.style;
-							val.asMapping.trailingComma = getAttrYamlMappingFormat!e.trailingComma;
-							val.asMapping.singleLine    = getAttrYamlMappingFormat!e.singleLine;
+							// 参照がnullの場合はマッピングにならない
+							if (val.type == YamlType.mapping)
+							{
+								val.asMapping.style         = getAttrYamlMappingFormat!e.style;
+								val.asMapping.trailingComma = getAttrYamlMappingFormat!e.trailingComma;
+								val.asMapping.singleLine    = getAttrYamlMappingFormat!e.singleLine;
+							}
 						}
 						else
 						{
@@ -6170,10 +6189,13 @@ public:
 						{
 							foreach (ref elm; val.asSequence.value[])
 							{
-								assert(elm.type == YamlType.mapping);
-								elm.asMapping.style         = getAttrYamlMappingFormat!e.style;
-								elm.asMapping.trailingComma = getAttrYamlMappingFormat!e.trailingComma;
-								elm.asMapping.singleLine    = getAttrYamlMappingFormat!e.singleLine;
+								// 参照がnullの場合はマッピングにならない
+								if (elm.type == YamlType.mapping)
+								{
+									elm.asMapping.style         = getAttrYamlMappingFormat!e.style;
+									elm.asMapping.trailingComma = getAttrYamlMappingFormat!e.trailingComma;
+									elm.asMapping.singleLine    = getAttrYamlMappingFormat!e.singleLine;
+								}
 							}
 						}
 						else
@@ -6257,6 +6279,7 @@ public:
 	 * - `Tuple` - シーケンスから復元
 	 * - `SumType` - マッピング先頭の`@kind`タグ、または整数/実数/文字列/
 	 *   真偽値/null/配列/連想配列の型から一意に判定して復元
+	 * - ポインタ - 参照先の値へ読み込む(`null`の場合は後述)
 	 * - 集約型(struct/class/union): 以下のいずれかの条件を満たすもの
 	 *   - `toYaml`/`fromYaml`メンバーを持つ
 	 *   - 単純な公開メンバー変数で構成される
@@ -6278,8 +6301,10 @@ public:
 	 * バイナリ型に与えたBase64URLの文字列が正しくない場合も同じで、既定では空にする。
 	 * 
 	 * `null`と`undefined`は値がないものとして扱い、`Tuple`を除いて種類の誤りとしない。
-	 * クラスのインスタンスは生成しない。変換先の参照が`null`の場合は、`null`のままとするか、
-	 * `strict`が`true`なら例外を投げる。先に生成しておくか、`fromYaml`を定義すること。
+	 * クラスのインスタンスとポインタの参照先は生成しない。変換先が`null`の場合は、`null`のまま
+	 * とするか、`strict`が`true`なら例外を投げる。先に生成しておくか、`@convBy`などの変換関数で
+	 * 生成するか、`fromYaml`を定義すること。
+	 * 入力が`null`の場合は、既にあるインスタンスを変更しない。
 	 * 
 	 * Params:
 	 *      src = デシリアライズ元の値
@@ -6525,6 +6550,18 @@ public:
 			 || src.dereference().type == YamlType.nullfied || src.dereference().type == YamlType.undefined,
 				format("Cannot deserialize: No type of the SumType matches the value of %s", src.dereference().type));
 		}
+		else static if (isPointer!T && isSerializable!T && isMutable!(PointerTarget!T))
+		{
+			// nullは値がないことを表すため、参照先を変更しない
+			if (src.dereference().type == YamlType.nullfied || src.dereference().type == YamlType.undefined)
+				return;
+			if (dst is null)
+			{
+				enforce(!strict, "Cannot deserialize: The destination pointer is null");
+				return;
+			}
+			deserializeImpl(src, *dst);
+		}
 		else static if (isAggregateType!T && hasConvertYamlMethodA!T)
 			dst = T.fromYaml(src);
 		else static if (isAggregateType!T && hasConvertYamlMethodB!T)
@@ -6532,7 +6569,7 @@ public:
 		else static if (isAggregateType!T)
 		{
 			// その他の構造体・クラス
-			static if (is(T == class))
+			static if (is(T == class) || is(T == interface))
 			{
 				// インスタンスの確保はアロケーターの役割だが、未対応のため生成しない
 				if (dst is null)
@@ -11656,4 +11693,130 @@ version (unittest)
 	assert(deserializeForTest!Data("a: &x [1, 2]\nb: *x\n", true).b == [1, 2]);
 	assert(deserializeForTest!Data("z: &x 1\nb: *x\n", false).b.length == 0);
 	assertThrown!Exception(deserializeForTest!Data("z: &x 1\nb: *x\n", true));
+}
+
+// nullの参照とポインタは、変換メソッドの有無によらずnullとして出力する
+@safe unittest
+{
+	static interface Shape { }
+	static class PointClass { int x = 7; }
+	static class ConvClass
+	{
+		int x;
+		YamlValue toYaml(ref YamlBuilder b) const @safe { return b.make(x); }
+		static ConvClass fromYaml(in YamlValue) @safe { return new ConvClass; }
+	}
+	@kind("k") static class KindClass { int x; }
+	static struct Node { int v; Node* next; }
+	static struct Data
+	{
+		PointClass c;
+		Shape i;
+		ConvClass conv;
+		int* p;
+		Node* n;
+		@mappingFormat(CollectionStyle.flow)
+		PointClass f;
+		@mappingFormat(CollectionStyle.flow)
+		PointClass[] fs;
+		SumType!(KindClass, int) st;
+	}
+	
+	Data src;
+	src.fs = [null];
+	auto v = serializeToYaml(src);
+	static foreach (name; ["c", "i", "conv", "p", "n", "f", "st"])
+		assert(v.asMapping[name].type == YamlType.nullfied, name);
+	assert(v.asMapping["fs"].asSequence.value[0].type == YamlType.nullfied);
+	assert(serializeToYaml(PointClass.init).type == YamlType.nullfied);
+	assert(serializeToYaml(Data.init.p).type == YamlType.nullfied);
+}
+
+// ポインタは、参照先の値を読み書きする
+@safe unittest
+{
+	static class PointClass { int x = 7; }
+	static struct Node { int v; Node* next; }
+	static struct Data { PointClass c; int* p; Node* n; }
+	
+	static assert(isSerializable!Data);
+	static assert(isSerializable!Node);
+	static assert(isSerializable!(int*));
+	static assert(!isSerializable!(void*));
+	static assert(!isSerializable!(void function()));
+	
+	auto src = Data(new PointClass, new int(1), new Node(2, new Node(3)));
+	src.c.x = 4;
+	immutable str = serializeToYamlString(src);
+	foreach (strict; [false, true])
+	{
+		YamlBuilder builder;
+		builder.strict = strict;
+		// 割り当て済みのインスタンスへ、参照を変えずに読み込む
+		auto dst = Data(new PointClass, new int, new Node(0, new Node));
+		auto org = dst;
+		assert(builder.deserialize(builder.parse(str), dst));
+		assert(dst is org);
+		assert(dst.c.x == 4);
+		assert(*dst.p == 1);
+		assert(dst.n.v == 2);
+		assert(dst.n.next.v == 3);
+		assert(dst.n.next.next is null);
+		
+		// 入力がnullの場合は、参照も参照先も変更しない
+		assert(builder.deserialize(builder.parse(serializeToYamlString(Data.init)), dst));
+		assert(dst is org);
+		assert(dst.c.x == 4);
+		assert(*dst.p == 1);
+		
+		// 入力と変換先の両方がnullの場合は、失敗としない
+		dst = Data.init;
+		assert(builder.deserialize(builder.parse(serializeToYamlString(Data.init)), dst));
+		assert(dst is Data.init);
+	}
+}
+
+// インスタンスは生成しないため、変換先がnullの場合は、既定ではnullのままとし、strictでは失敗とする
+@safe unittest
+{
+	import std.exception: assertThrown;
+	static class PointClass { int x = 7; }
+	static struct Data(T) { T m; }
+	
+	void check(T)(T src)
+	{
+		YamlBuilder builder;
+		auto v = builder.serialize(Data!T(src));
+		Data!T dst;
+		assert(builder.deserialize(v, dst));
+		assert(dst.m is null);
+		assert(builder.deserialize!(Data!T)(v).m is null);
+		builder.strict = true;
+		assert(!builder.deserialize(v, dst));
+		assert(dst.m is null);
+		assertThrown!Exception(builder.deserialize!(Data!T)(v));
+	}
+	check(new PointClass);
+	check(new int(1));
+	
+	// 書き換えられない参照先は変更しない
+	YamlBuilder builder;
+	auto dst = Data!(const(int)*)(new int(1));
+	assert(builder.deserialize(builder.serialize(Data!(const(int)*)(new int(2))), dst));
+	assert(*dst.m == 1);
+}
+
+// 変換関数を使えば、インスタンスを割り当てていないポインタにも読み込める
+@safe unittest
+{
+	static struct Proxy
+	{
+		static string to(in int* v) @safe { return v is null ? "" : (*v).to!string; }
+		static int* from(string v) @safe { return v.length ? new int(v.to!int) : null; }
+	}
+	static struct Data { @(attr.convBy!Proxy) int* p; }
+	
+	auto dst = deserializeFromYaml!Data(serializeToYaml(Data(new int(5))));
+	assert(*dst.p == 5);
+	assert(deserializeFromYaml!Data(serializeToYaml(Data.init)).p is null);
 }

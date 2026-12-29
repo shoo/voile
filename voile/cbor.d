@@ -5,6 +5,9 @@
  * It includes definitions for various CBOR data types, a builder for constructing CBOR values,
  * and methods for converting between CBOR and native D types.
  * 
+ * To report a null destination and other deserialization failures with an exception, set
+ * `CborBuilder.strict` to `true`. Module-level functions always use the default behavior.
+ * 
  * See_Also: [RFC 7049](https://tools.ietf.org/html/rfc7049)
  */
 module voile.cbor;
@@ -271,6 +274,8 @@ template isSerializable(T)
 		enum isSerializable = true;
 	else static if (isSerializableTuple!T)
 		enum isSerializable = true;
+	else static if (isPointer!T)
+		enum isSerializable = isAggregateType!(PointerTarget!T) || isSerializable!(PointerTarget!T);
 	else static if (isAggregateType!T && !isSumType!T && !isInstanceOf!(Tuple, T))
 		enum isSerializable = () {
 			bool ret = true;
@@ -936,6 +941,16 @@ public:
 	}
 	
 	/***************************************************************************
+	 * Whether to report values that cannot be deserialized as errors
+	 * 
+	 * - `false` (default): If the destination reference or pointer is null, it is left null.
+	 *   The overload of `deserialize` that returns a value returns `T.init` on failure.
+	 * - `true`: A null destination is a failure unless the source is `null`.
+	 *   The overload of `deserialize` that returns a value throws an exception on failure.
+	 */
+	bool strict = false;
+	
+	/***************************************************************************
 	 * Create a CborValue from a given value.
 	 */
 	CborValue make(T)(auto ref T value) @safe
@@ -1358,6 +1373,8 @@ public:
 	 *   - Converted to a map type CborValue
 	 *     - All types have the @kind attribute
 	 *   - Recursively serialized
+	 * - Pointer
+	 *   - The value it points to is serialized. A pointer to `void` or a function is not supported
 	 * - Aggregate type (struct, class, union): meets one of the following conditions
 	 *   - Composed of simple public member variables
 	 *     - Converted to a map type CborValue
@@ -1370,10 +1387,19 @@ public:
 	 *   - toCbor/fromCbor methods, where fromCtor is a static method
 	 *   - toBinary/fromBinary methods, where fromBinary is a static method
 	 *   - toRepresentation/fromRepresentation methods, where fromRepresentation is a static method
+	 * 
+	 * A null reference to a class or an interface, and a null pointer, are serialized as `null`
+	 * without calling methods such as `toCbor`. Circular references are not detected.
 	 */
 	CborValue serialize(T)(T value) @safe
 	{
 		import std.json;
+		static if (is(T == class) || is(T == interface))
+		{
+			// 参照がnullの場合は、メンバーも変換メソッドも使用できない
+			if (value is null)
+				return nullValue;
+		}
 		static if (is(T == CborValue))
 			return value;
 		else static if (is(T == JSONValue))
@@ -1407,8 +1433,11 @@ public:
 						alias Map = Dictionary!(CborValue, CborValue);
 						auto map = serialize(e);
 						enum kind = getKind!(typeof(e));
-						map._reqMap.items = Map.Item(CborValue(kind.key, this), CborValue(kind.value, this))
-							~ map._reqMap.items;
+						if (map.type == CborType.map)
+						{
+							map._reqMap.items = Map.Item(CborValue(kind.key, this), CborValue(kind.value, this))
+								~ map._reqMap.items;
+						}
 						return map;
 					}
 					else
@@ -1425,6 +1454,8 @@ public:
 				ary ~= serialize(value[idx]);
 			return CborValue(ary, this);
 		}
+		else static if (isPointer!T && isSerializable!T)
+			return value is null ? nullValue : serialize(*value);
 		else static if (isAggregateType!T && isSerializable!T && hasConvertCborMethodA!T)
 			return value.toCbor(this);
 		else static if (isAggregateType!T && isSerializable!T && hasConvertCborMethodB!T)
@@ -1501,41 +1532,7 @@ public:
 		assert(v.getValue!string("y") == "foo");
 	}
 	
-	/***************************************************************************
-	 * Deserialize a CborValue to a various data.
-	 * 
-	 * The deserialize function generates value from CborValue instance.
-	 * The data type must be one of the following.
-	 * 
-	 * - CborValue
-	 * - Integral type (int, uint, long, ulong, short, ushort, byte, ubyte)
-	 * - Floating point type (float, double)
-	 * - bool
-	 * - string
-	 * - binary (immutable(ubyte)[])
-	 * - null
-	 * - Array
-	 *   - Recursively deserialized
-	 * - AssociativeArray
-	 *   - Recursively deserialized
-	 * - SumType
-	 *   - Converted from a map type CborValue
-	 *     - All types have the @kind attribute
-	 *   - Recursively deserialized
-	 * - Aggregate type (struct, class, union): meets one of the following conditions
-	 *   - Composed of simple public member variables
-	 *     - Converted to a map type CborValue
-	 *     - Recursively deserialized
-	 *     - If the @ignore attribute is present, do not deserialize
-	 *     - If the @ignoreIf attribute is present, do not deserialize if the condition is met
-	 *     - If the @name attribute is present, use that name
-	 *     - If the @converter attribute is present, use that conversion proxy
-	 *     - If the @essential attribute is present, throw an exception if deserialization fails
-	 *   - toCbor/fromCbor methods, where fromCtor is a static method
-	 *   - toBinary/fromBinary methods, where fromBinary is a static method
-	 *   - toRepresentation/fromRepresentation methods, where fromRepresentation is a static method
-	 */
-	bool deserialize(T)(in CborValue src, ref T dst) @safe
+	private bool deserializeImpl(T)(in CborValue src, ref T dst) @safe
 	{
 		static if (is(T == CborValue))
 			dst = deepCopy(src);
@@ -1547,7 +1544,7 @@ public:
 			dst.length = src._reqArray.length;
 			foreach (i, ref e; src._reqArray)
 			{
-				if (!deserialize(e, dst[i]))
+				if (!deserializeImpl(e, dst[i]))
 					return false;
 			}
 		}
@@ -1558,7 +1555,7 @@ public:
 			{
 				KeyType!T key;
 				ValueType!T value;
-				if (!deserialize(e.key, key) || !deserialize(e.value, value))
+				if (!deserializeImpl(e.key, key) || !deserializeImpl(e.value, value))
 					return false;
 				dst[key] = value;
 			}
@@ -1596,7 +1593,7 @@ public:
 						if (kindIdx == i)
 						{
 							E ret;
-							if (!deserialize(src, ret))
+							if (!deserializeImpl(src, ret))
 								return false;
 							(() @trusted => dst = ret.move)();
 						}
@@ -1609,7 +1606,7 @@ public:
 					static if (Types.length == 1)
 					{
 						Types[0] ret;
-						if (!deserialize(src, ret))
+						if (!deserializeImpl(src, ret))
 							return false;
 						(() @trusted => dst = ret.move)();
 					}
@@ -1620,7 +1617,7 @@ public:
 					static if (Types.length == 1)
 					{
 						Types[0] ret;
-						if (!deserialize(src, ret))
+						if (!deserializeImpl(src, ret))
 							return false;
 						(() @trusted => dst = ret.move)();
 					}
@@ -1630,7 +1627,7 @@ public:
 					static if (Types.length == 1)
 					{
 						Types[0] ret;
-						if (!deserialize(src, ret))
+						if (!deserializeImpl(src, ret))
 							return false;
 						(() @trusted => dst = ret.move)();
 					}
@@ -1641,7 +1638,7 @@ public:
 					static if (Types.length == 1)
 					{
 						Types[0] ret;
-						if (!deserialize(src, ret))
+						if (!deserializeImpl(src, ret))
 							return false;
 						(() @trusted => dst = ret.move)();
 					}
@@ -1651,7 +1648,7 @@ public:
 					static if (Types.length == 1)
 					{
 						Types[0] ret;
-						if (!deserialize(src, ret))
+						if (!deserializeImpl(src, ret))
 							return false;
 						(() @trusted => dst = ret.move)();
 					}
@@ -1661,7 +1658,7 @@ public:
 					static if (Types.length == 1)
 					{
 						Types[0] ret;
-						if (!deserialize(src, ret))
+						if (!deserializeImpl(src, ret))
 							return false;
 						(() @trusted => dst = ret.move)();
 					}
@@ -1674,9 +1671,22 @@ public:
 			auto ary = src._reqArray;
 			static foreach (idx; 0..dst.length)
 			{
-				if (!deserialize(ary[idx], dst[idx]))
+				if (!deserializeImpl(ary[idx], dst[idx]))
 					return false;
 			}
+		}
+		else static if (isPointer!T && isSerializable!T && isMutable!(PointerTarget!T))
+		{
+			// nullは値がないことを表すため、参照先を変更しない
+			if (src.type == CborType.nullValue || src.type == CborType.undefined)
+				return true;
+			if (dst is null)
+			{
+				// インスタンスは生成しない
+				enforce(!strict, "Cannot deserialize: The destination reference is null");
+				return true;
+			}
+			return deserializeImpl(src, *dst);
 		}
 		else static if (isAggregateType!T && isSerializable!T && hasConvertCborMethod!T)
 			dst = T.fromCbor(src);
@@ -1687,6 +1697,18 @@ public:
 		else static if (isAggregateType!T && isSerializable!T)
 		{
 			// その他の構造体・クラス
+			static if (is(T == class) || is(T == interface))
+			{
+				// nullは値がないことを表すため、参照先を変更しない
+				if (src.type == CborType.nullValue || src.type == CborType.undefined)
+					return true;
+				if (dst is null)
+				{
+					// インスタンスは生成しない
+					enforce(!strict, "Cannot deserialize: The destination reference is null");
+					return true;
+				}
+			}
 			static foreach (i, m; dst.tupleof[])
 			{{
 				// メンバー変数をデシリアライズ
@@ -1720,7 +1742,7 @@ public:
 								(() @trusted => dst.tupleof[i] = convFrom!(m, CborValue)(e.value))();
 							else
 							{
-								if (!deserialize(e.value, dst.tupleof[i]))
+								if (!deserializeImpl(e.value, dst.tupleof[i]))
 									return false;
 							}
 							static if (hasEssential!m)
@@ -1740,12 +1762,68 @@ public:
 		
 		return true;
 	}
+	
+	/***************************************************************************
+	 * Deserialize a CborValue to a various data.
+	 * 
+	 * The deserialize function generates value from CborValue instance.
+	 * The data type must be one of the following.
+	 * 
+	 * - CborValue
+	 * - Integral type (int, uint, long, ulong, short, ushort, byte, ubyte)
+	 * - Floating point type (float, double)
+	 * - bool
+	 * - string
+	 * - binary (immutable(ubyte)[])
+	 * - null
+	 * - Array
+	 *   - Recursively deserialized
+	 * - AssociativeArray
+	 *   - Recursively deserialized
+	 * - SumType
+	 *   - Converted from a map type CborValue
+	 *     - All types have the @kind attribute
+	 *   - Recursively deserialized
+	 * - Pointer
+	 *   - Deserialized into the value it points to. See below for a null pointer
+	 * - Aggregate type (struct, class, union): meets one of the following conditions
+	 *   - Composed of simple public member variables
+	 *     - Converted to a map type CborValue
+	 *     - Recursively deserialized
+	 *     - If the @ignore attribute is present, do not deserialize
+	 *     - If the @ignoreIf attribute is present, do not deserialize if the condition is met
+	 *     - If the @name attribute is present, use that name
+	 *     - If the @converter attribute is present, use that conversion proxy
+	 *     - If the @essential attribute is present, a missing key is always an error
+	 *   - toCbor/fromCbor methods, where fromCtor is a static method
+	 *   - toBinary/fromBinary methods, where fromBinary is a static method
+	 *   - toRepresentation/fromRepresentation methods, where fromRepresentation is a static method
+	 * 
+	 * An instance of a class or the target of a pointer is not created automatically. If the
+	 * destination is null, it is left null, or it is a failure when `strict` is `true`.
+	 * Create the instance beforehand, use a converter such as `@convBy`, or define `fromCbor`.
+	 * If the source is `null`, an existing instance is left unchanged.
+	 * 
+	 * On failure, the overload that returns `bool` returns `false`. The other overload returns
+	 * `T.init`, or throws an exception when `strict` is `true`. If a conversion function throws or
+	 * the key of an @essential member is missing, it throws regardless of `strict`.
+	 */
+	bool deserialize(T)(in CborValue src, ref T dst) @safe
+	{
+		try
+			return deserializeImpl(src, dst);
+		catch (Exception)
+			return false;
+	}
 	/// ditto
 	T deserialize(T)(in CborValue src) @safe
 	{
 		T ret;
-		if (!deserialize(src, ret))
+		if (!deserializeImpl(src, ret))
+		{
+			enforce(!strict, "Cannot deserialize: The value does not match the destination type");
 			return T.init;
+		}
 		return ret;
 	}
 	///
@@ -1983,12 +2061,18 @@ alias CborBuilder = Builder;
 
 private __gshared CborBuilder g_defaultBuilder;
 
+// 初期化後に変更しないため、複数のスレッドから同時に参照しても競合しない
+private ref CborBuilder defaultBuilder() @trusted nothrow @nogc
+{
+	return g_defaultBuilder;
+}
+
 /*******************************************************************************
  * Perse CBOR data
  */
 CborValue parseCBOR(immutable(ubyte)[] binary) @trusted
 {
-	return g_defaultBuilder.parse(binary);
+	return defaultBuilder.parse(binary);
 }
 
 ///
@@ -2005,7 +2089,7 @@ CborValue parseCBOR(immutable(ubyte)[] binary) @trusted
  */
 CborValue makeCbor(T)(auto ref T val) @safe
 {
-	return g_defaultBuilder.make(val);
+	return defaultBuilder.make(val);
 }
 
 ///
@@ -2039,7 +2123,7 @@ immutable(ubyte)[] toCBOR(CborValue cv) @trusted
  */
 CborValue serializeToCbor(T)(in T src) @safe
 {
-	return g_defaultBuilder.serialize(src);
+	return defaultBuilder.serialize(src);
 }
 
 ///
@@ -2063,7 +2147,7 @@ CborValue serializeToCbor(T)(in T src) @safe
 immutable(ubyte)[] serializeToCborBinary(T)(in T src) @safe
 {
 	auto app = appender!(immutable(ubyte)[]);
-	g_defaultBuilder.build(app, g_defaultBuilder.serialize(src));
+	defaultBuilder.build(app, defaultBuilder.serialize(src));
 	return app.data;
 }
 
@@ -2086,7 +2170,7 @@ immutable(ubyte)[] serializeToCborBinary(T)(in T src) @safe
  */
 bool deserializeFromCbor(T)(in CborValue src, ref T dst) @safe
 {
-	return g_defaultBuilder.deserialize(src, dst);
+	return defaultBuilder.deserialize(src, dst);
 }
 ///
 @safe unittest
@@ -2102,17 +2186,17 @@ bool deserializeFromCbor(T)(in CborValue src, ref T dst) @safe
 /// ditto
 T deserializeFromCbor(T)(in CborValue src) @safe
 {
-	return g_defaultBuilder.deserialize!T(src);
+	return defaultBuilder.deserialize!T(src);
 }
 /// ditto
 bool deserializeFromCborBinary(T)(immutable(ubyte)[] src, ref T dst) @safe
 {
-	return deserializeFromCbor(g_defaultBuilder.parse(src), dst);
+	return deserializeFromCbor(defaultBuilder.parse(src), dst);
 }
 /// ditto
 T deserializeFromCborBinary(T)(immutable(ubyte)[] src) @safe
 {
-	return deserializeFromCbor!T(g_defaultBuilder.parse(src));
+	return deserializeFromCbor!T(defaultBuilder.parse(src));
 }
 
 // Test of the CBOR builder
@@ -2469,4 +2553,165 @@ T deserializeFromCborBinary(T)(immutable(ubyte)[] src) @safe
 	ok = deserializeFromCborBinary(bin, dat);
 	assert(ok);
 	dat = deserializeFromCborBinary!A(bin);
+}
+
+// nullの参照とポインタは、変換メソッドの有無によらずnullとして出力する
+@safe unittest
+{
+	static interface Shape { }
+	static class PointClass { int x = 7; }
+	static class ConvClass
+	{
+		int x;
+		CborValue toCbor(ref Builder b) const @safe { return b.make(x); }
+		static ConvClass fromCbor(in CborValue) @safe { return new ConvClass; }
+	}
+	@kind("k") static class KindClass { int x; }
+	static struct Node { int v; Node* next; }
+	static struct Data
+	{
+		PointClass c;
+		Shape i;
+		ConvClass conv;
+		int* p;
+		Node* n;
+		PointClass f;
+		PointClass[] fs;
+		SumType!(KindClass, int) st;
+	}
+	
+	Data src;
+	src.fs = [null];
+	auto v = serializeToCbor(src);
+	foreach (ref e; v._reqMap.items)
+	{
+		if (e.key.get!string == "fs")
+		{
+			assert(e.value._reqArray[0].type == CborType.nullValue);
+		}
+		else
+		{
+			assert(e.value.type == CborType.nullValue, e.key.get!string);
+		}
+	}
+	assert(v._reqMap.items.length == 8);
+	assert(serializeToCbor(PointClass.init).type == CborType.nullValue);
+	assert(serializeToCbor(Data.init.p).type == CborType.nullValue);
+}
+
+// ポインタは、参照先の値を読み書きする
+@safe unittest
+{
+	static class PointClass { int x = 7; }
+	static struct Node { int v; Node* next; }
+	static struct Data { PointClass c; int* p; Node* n; }
+	
+	static assert(isSerializable!Data);
+	static assert(isSerializable!Node);
+	static assert(isSerializable!(int*));
+	static assert(!isSerializable!(void*));
+	static assert(!isSerializable!(void function()));
+	
+	auto src = Data(new PointClass, new int(1), new Node(2, new Node(3)));
+	src.c.x = 4;
+	auto v = serializeToCbor(src);
+	foreach (strict; [false, true])
+	{
+		Builder builder;
+		builder.strict = strict;
+		// 割り当て済みのインスタンスへ、参照を変えずに読み込む
+		auto dst = Data(new PointClass, new int, new Node(0, new Node));
+		auto org = dst;
+		assert(builder.deserialize(v, dst));
+		assert(dst is org);
+		assert(dst.c.x == 4);
+		assert(*dst.p == 1);
+		assert(dst.n.v == 2);
+		assert(dst.n.next.v == 3);
+		assert(dst.n.next.next is null);
+		// 入力がnullの場合は、参照も参照先も変更しない
+		assert(builder.deserialize(serializeToCbor(Data.init), dst));
+		assert(dst is org);
+		assert(dst.c.x == 4);
+		assert(*dst.p == 1);
+		// 入力と変換先の両方がnullの場合は、失敗としない
+		dst = Data.init;
+		assert(builder.deserialize(serializeToCbor(Data.init), dst));
+		assert(dst is Data.init);
+	}
+}
+
+// インスタンスは生成しないため、変換先がnullの場合は、既定ではnullのままとし、strictでは失敗とする
+@safe unittest
+{
+	import std.exception: assertThrown;
+	static class PointClass { int x = 7; }
+	static struct Data(T) { T m; }
+	
+	void check(T)(T src)
+	{
+		Builder builder;
+		auto v = builder.serialize(Data!T(src));
+		Data!T dst;
+		assert(builder.deserialize(v, dst));
+		assert(dst.m is null);
+		assert(builder.deserialize!(Data!T)(v).m is null);
+		builder.strict = true;
+		assert(!builder.deserialize(v, dst));
+		assert(dst.m is null);
+		assertThrown!Exception(builder.deserialize!(Data!T)(v));
+	}
+	check(new PointClass);
+	check(new int(1));
+	
+	// 書き換えられない参照先は変更しない
+	Builder builder;
+	auto dst = Data!(const(int)*)(new int(1));
+	assert(!builder.deserialize(builder.serialize(Data!(const(int)*)(new int(2))), dst));
+	assert(*dst.m == 1);
+}
+
+// 変換関数を使えば、インスタンスを割り当てていないポインタにも読み込める
+@safe unittest
+{
+	import std.conv: to;
+	static struct Proxy
+	{
+		static string to(in int* v) @safe { return v is null ? "" : (*v).to!string; }
+		static int* from(string v) @safe { return v.length ? new int(v.to!int) : null; }
+	}
+	static struct Data { @(attr.convBy!Proxy) int* p; }
+	
+	auto dst = deserializeFromCbor!Data(serializeToCbor(Data(new int(5))));
+	assert(*dst.p == 5);
+	assert(deserializeFromCbor!Data(serializeToCbor(Data.init)).p is null);
+}
+
+// 値を返すdeserializeは、失敗すると既定ではT.initを返し、strictでは例外を投げる
+@safe unittest
+{
+	import std.exception: assertThrown;
+	Builder builder;
+	assert(builder.deserialize!(void*)(builder.make(1)) is null);
+	builder.strict = true;
+	assertThrown!Exception(builder.deserialize!(void*)(builder.make(1)));
+	assert(builder.deserialize!int(builder.make(1)) == 1);
+}
+
+// boolを返すdeserializeは、strictによらず例外を投げない
+@safe unittest
+{
+	import std.exception: assertThrown;
+	static struct Src { int a = 1; }
+	static struct Data { int a = 10; @essential int b = 20; }
+	auto cv = serializeToCbor(Src.init);
+	foreach (strict; [false, true])
+	{
+		Builder builder;
+		builder.strict = strict;
+		Data dst;
+		assert(!builder.deserialize(cv, dst));
+		assert(dst.b == 20);
+		assertThrown!Exception(builder.deserialize!Data(cv));
+	}
 }
