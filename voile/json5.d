@@ -5,6 +5,11 @@
  * It includes definitions for various JSON5 data types, a builder for constructing JSON5 values,
  * and methods for converting between JSON5 and native D types.
  * 
+ * By default, this module reads as much as possible and avoids reporting errors: a value that
+ * cannot be read is left as its default value. To detect invalid text and values that do not match
+ * the destination type, set `Json5Builder.strict` to `true`; an exception is then thrown.
+ * Module-level functions such as `parseJson` and `deserializeFromJson` always use the default behavior.
+ * 
  * See_Also: [specs.json5.org](https://spec.json5.org/)
  */
 module voile.json5;
@@ -742,14 +747,14 @@ private:
 	}
 	// _reqで始まるメソッドは値の種類を確かめず、種類が違うと別の値の領域を読んでしまう。
 	// デシリアライズでは、要素やメンバーを読む前に必ずこのメソッドで確認する。
-	// nullとundefinedは「値なし」とし、falseを返す。
-	bool _hasContents(Type expected) const @safe
+	// nullとundefinedは「値なし」であり、種類の誤りではないため、strictでも例外にしない。
+	bool _hasContents(bool strict, in Type[] expected...) const @safe
 	{
-		if (type == Type.nullfied || type == Type.undefined)
-			return false;
-		enforce(type == expected,
-			format("Cannot deserialize: %s is required, but the value is %s", expected, type));
-		return true;
+		if (expected.canFind(type))
+			return true;
+		enforce(!strict || type == Type.nullfied || type == Type.undefined,
+			format("Cannot deserialize: %-(%s or %) is required, but the value is %s", expected, type));
+		return false;
 	}
 	void _assignInst(T)(T v) @trusted
 	{
@@ -1368,9 +1373,9 @@ public:
 	//##########################################################################
 	
 	/***************************************************************************
-	 * JSON5として不正な入力をエラーにするかどうか
+	 * 不正な入力や、変換先の型に合わない値をエラーにするかどうか
 	 * 
-	 * `false`(既定)の場合は、不正な入力でも読める範囲をなるべく読む。
+	 * `false`(既定)の場合は、不正な入力でも読める範囲をなるべく読み、読めない値は規定値とする。
 	 * `true` の場合は、`parse` が次のような入力で例外を投げる。
 	 * - 値がない、または値の後ろに空白とコメント以外がある
 	 * - オブジェクト、配列、文字列、ブロックコメントが閉じていない
@@ -1380,6 +1385,9 @@ public:
 	 * - ブロックコメントが入れ子になっている
 	 * 
 	 * キーの重複はJSON5の文法で禁止されていないため、エラーにしない。
+	 * 
+	 * また、`deserialize` は、値の種類が変換先の型と合わない場合に例外を投げる。
+	 * 値が変換先の型の範囲に収まるかどうかは確かめない。
 	 */
 	bool strict = false;
 	
@@ -3826,13 +3834,17 @@ public:
 	 *   - toBinary/fromBinary methods, where fromBinary is a static method
 	 *   - toRepresentation/fromRepresentation methods, where fromRepresentation is a static method
 	 * 
-	 * If the kind of the value does not match the destination type, it is handled as follows.
+	 * If the kind of the value does not match the destination type, it depends on `strict`.
 	 * 
-	 * - An array requires an array value, and an associative array and an aggregate type require
-	 *   an object value. Otherwise, an exception is thrown. However, `null` and `undefined` are
-	 *   treated as having no value: an array becomes empty, and the others are left unchanged.
-	 * - A Tuple requires an array value with enough elements. Otherwise, an exception is thrown.
-	 * - The overload that returns `bool` returns `false` instead of throwing an exception.
+	 * - `false` (default): The value is ignored without an exception. An array becomes empty, and
+	 *   a scalar becomes the default value of its type. Associative arrays, aggregate types,
+	 *   and missing elements of a Tuple are left unchanged.
+	 * - `true`: An exception is thrown. The overload that returns `bool` returns `false` instead.
+	 * 
+	 * `null` and `undefined` are treated as having no value, which is not a mismatch except for a Tuple.
+	 * An instance of a class is not created automatically. If the destination reference is null, it is
+	 * left null, or an exception is thrown when `strict` is `true`. Create the instance beforehand,
+	 * or define `fromJson`.
 	 */
 	void deserializeImpl(T)(in JsonValue src, ref T dst) @safe
 	{
@@ -3843,21 +3855,37 @@ public:
 		else static if (is(U == StdJsonValue))
 			dst = src.toStdJson();
 		else static if (isSomeString!T)
+		{
+			src._hasContents(strict, JsonType.string);
 			dst = src.get!U;
+		}
 		else static if (isIntegral!T)
+		{
+			src._hasContents(strict, JsonType.integer, JsonType.uinteger, JsonType.floating);
 			dst = src.get!U;
+		}
 		else static if (isFloatingPoint!T)
+		{
+			src._hasContents(strict, JsonType.integer, JsonType.uinteger, JsonType.floating);
 			dst = src.get!U;
+		}
 		else static if (isBoolean!T)
+		{
+			src._hasContents(strict,
+				JsonType.boolean, JsonType.integer, JsonType.uinteger, JsonType.string);
 			dst = src.get!U;
+		}
 		else static if (isBinary!T)
+		{
+			src._hasContents(strict, JsonType.string);
 			dst = Base64URLNoPadding.decode(src.get!string);
+		}
 		else static if (is(T == typeof(null)))
 			dst = null;
 		else static if (isArray!T)
 		{
 			// 配列
-			if (src._hasContents(JsonType.array))
+			if (src._hasContents(strict, JsonType.array))
 			{
 				dst.length = src._reqArray.length;
 				foreach (i, ref e; src._reqArray)
@@ -3871,7 +3899,7 @@ public:
 		else static if (isAssociativeArray!T)
 		{
 			// 連想配列
-			if (src._hasContents(JsonType.object)) foreach (ref e; src._reqObj.byKeyValue)
+			if (src._hasContents(strict, JsonType.object)) foreach (ref e; src._reqObj.byKeyValue)
 			{
 				ValueType!T value;
 				deserializeImpl(e.value, value);
@@ -3880,17 +3908,22 @@ public:
 		}
 		else static if (isTuple!T)
 		{
-			enforce(src._hasContents(JsonType.array) && src._reqArray.length >= dst.length,
+			immutable hasElements = src._hasContents(strict, JsonType.array);
+			immutable elementCount = hasElements ? src._reqArray.length : 0;
+			enforce(!strict || elementCount >= dst.length,
 				format("Cannot deserialize: An array of %d or more elements is required", dst.length));
-			auto ary = src._reqArray;
 			static foreach (idx; 0..dst.length)
-				deserializeImpl(ary[idx], dst[idx]);
+			{
+				if (idx < elementCount)
+					deserializeImpl(src._reqArray[idx], dst[idx]);
+			}
 		}
 		else static if (isSumType!T)
 		{
 			// SumTypeの場合
 			// AggregateTypeの場合は、@kind属性で指定された値を付与して判別に用いる
 			// それ以外の場合は、整数、実数、文字列、バイナリ、真偽値のいずれかがユニークでなければならない
+			bool found = false;
 			switch (src.type)
 			{
 			case JsonType.integer:
@@ -3901,6 +3934,7 @@ public:
 					Types[0] ret;
 					deserializeImpl(src, ret);
 					(() @trusted => dst = ret.move)();
+					found = true;
 				}
 				break;
 			case JsonType.floating:
@@ -3910,6 +3944,7 @@ public:
 					Types[0] ret;
 					deserializeImpl(src, ret);
 					(() @trusted => dst = ret.move)();
+					found = true;
 				}
 				break;
 			case JsonType.string:
@@ -3920,12 +3955,14 @@ public:
 					Types1[0] ret;
 					deserializeImpl(src, ret);
 					(() @trusted => dst = ret.move)();
+					found = true;
 				}
 				else static if (Types1.length == 0 && Types2.length == 1)
 				{
 					Types2[0] ret;
 					deserializeImpl(src, ret);
 					(() @trusted => dst = ret.move)();
+					found = true;
 				}
 				else
 				{
@@ -3954,6 +3991,7 @@ public:
 					Types[0] ret;
 					deserializeImpl(src, ret);
 					(() @trusted => dst = ret.move)();
+					found = true;
 				}
 				break;
 			case JsonType.array:
@@ -3963,6 +4001,7 @@ public:
 					Types[0] ret;
 					deserializeImpl(src, ret);
 					(() @trusted => dst = ret.move)();
+					found = true;
 				}
 				break;
 			case JsonType.object:
@@ -3997,6 +4036,7 @@ public:
 							E ret;
 							deserializeImpl(src, ret);
 							(() @trusted => dst = ret.move)();
+							found = true;
 						}
 					}
 				}
@@ -4009,6 +4049,7 @@ public:
 						Types[0] ret;
 						deserializeImpl(src, ret);
 						(() @trusted => dst = ret.move)();
+						found = true;
 					}
 				}
 				break;
@@ -4016,6 +4057,9 @@ public:
 				// Ignore
 				break;
 			}
+			enforce(!strict || found
+			 || src.type == JsonType.nullfied || src.type == JsonType.undefined,
+				format("Cannot deserialize: No type of the SumType matches the value of %s", src.type));
 		}
 		else static if (isAggregateType!T && hasConvertJsonMethodA!T)
 			dst = T.fromJson(src);
@@ -4032,6 +4076,16 @@ public:
 		else static if (isAggregateType!T)
 		{
 			// その他の構造体・クラス
+			static if (is(T == class))
+			{
+				// インスタンスの確保はアロケーターの役割だが、未対応のため生成しない
+				if (dst is null)
+				{
+					enforce(!src._hasContents(strict, JsonType.object) || !strict,
+						"Cannot deserialize: The destination class reference is null");
+					return;
+				}
+			}
 			static foreach (i, m; dst.tupleof[])
 			{{
 				// メンバー変数をデシリアライズ
@@ -4052,7 +4106,7 @@ public:
 						bool isIgnored = getPredIgnoreIf!(m, const(T), const(JsonValue))(dst, src);
 					else
 						enum isIgnored = false;
-					if (!isIgnored && src._hasContents(JsonType.object)) foreach (ref e; src._reqObj.byKeyValue)
+					if (!isIgnored && src._hasContents(strict, JsonType.object)) foreach (ref e; src._reqObj.byKeyValue)
 					{
 						static if (hasName!m)
 							enum memberName = getName!m;
@@ -5548,42 +5602,76 @@ T deserializeFromJsonString(T)(in char[] src) @safe
 	assert(jv.getValue!int("y") == 8);
 }
 
-// 種類の異なる値をデシリアライズすると、異常終了せずに例外またはfalseになる
+version (unittest)
+{
+	// strictの有無を指定してデシリアライズする
+	private T deserializeForTest(T)(string src, bool strict) @safe
+	{
+		Json5Builder builder;
+		builder.strict = strict;
+		return builder.deserialize!T(builder.parse(src));
+	}
+}
+
+// 種類の異なる値は、既定では規定値とし、strictでは例外またはfalseになる
 @safe unittest
 {
 	import std.exception: assertThrown;
-	import std.typecons: Tuple;
+	import std.typecons: Tuple, tuple;
 	
 	static struct Point { int x = 7; }
+	static class PointClass { int x = 7; }
 	static struct Data(T) { T m; }
+	enum Color { red, blue }
 	
-	void checkNg(T)(string[] values...)
+	void check(T)(T expected, string[] values...)
 	{
 		foreach (v; values)
 		{
 			immutable src = "{m: " ~ v ~ "}";
+			assert(deserializeForTest!(Data!T)(src, false).m == expected, src);
+			assertThrown!Exception(deserializeForTest!(Data!T)(src, true), src);
+			
+			Json5Builder builder;
 			Data!T dst;
-			assert(!deserializeFromJsonString(src, dst), src);
-			assertThrown!Exception(deserializeFromJsonString!(Data!T)(src), src);
+			assert(builder.deserialize(builder.parse(src), dst), src);
+			builder.strict = true;
+			assert(!builder.deserialize(builder.parse(src), dst), src);
 		}
 	}
-	checkNg!Point("1", "1.5", "true", "'a'", "''", "[]", "[1]");
-	checkNg!(string[])("1", "1.5", "true", "'a'", "''", "{}", "{x: 1}");
-	checkNg!(int[string])("1", "1.5", "true", "'a'", "''", "[]", "[1]");
-	checkNg!(Tuple!(int, string))("1", "1.5", "true", "'a'", "''", "{}", "{x: 1, y: 2}", "null", "[]", "[1]");
+	check(Point.init, "1", "1.5", "true", "'a'", "''", "[]", "[1]");
+	check((string[]).init, "1", "1.5", "true", "'a'", "''", "{}", "{x: 1}");
+	check((int[string]).init, "1", "1.5", "true", "'a'", "''", "[]", "[1]");
+	check(tuple(0, ""), "1", "1.5", "true", "'a'", "''", "{}", "{x: 1, y: 2}", "null", "[]");
+	check(tuple(1, ""), "[1]");
+	check(0, "true", "'a'", "[1]", "{x: 1}");
+	check(Color.red, "'blue'");
+	check(false, "1.5", "[1]");
+	check("", "1", "true", "{x: 1}");
+	check((immutable(ubyte)[]).init, "1", "[1]");
+	check(SumType!(int, string).init, "1.5", "true", "{x: 1}");
 	// 入れ子の要素の種類が異なる場合
-	checkNg!(Point[])("[{x: 1}, 1]");
-	checkNg!(int[][string])("{a: [1], b: 1}");
-	checkNg!(Tuple!(int, Point))("[1, 2]");
+	check([Point(1), Point.init], "[{x: 1}, 1]");
+	check(["a": [1], "b": (int[]).init], "{a: [1], b: 1}");
+	check(tuple(1, Point.init), "[1, 2]");
+	// インスタンスを生成しないため、参照がnullのクラスには書き込めない
+	foreach (src; ["1", "'a'", "[1]", "{x: 1}"])
+	{
+		assert(deserializeForTest!PointClass(src, false) is null, src);
+		assertThrown!Exception(deserializeForTest!PointClass(src, true), src);
+		assert(deserializeForTest!(PointClass[])("[" ~ src ~ "]", false)[0] is null, src);
+		assertThrown!Exception(deserializeForTest!(PointClass[])("[" ~ src ~ "]", true), src);
+	}
 }
 
-// nullと空の文書は、種類の誤りではなく「値なし」として扱う
+// strictでも、変換できる値と、値がないことを表すnullは例外にしない
 @safe unittest
 {
 	import std.exception: assertThrown, collectExceptionMsg;
 	import std.typecons: Tuple, tuple;
 	
 	static struct Point { int x = 7; }
+	static class PointClass { int x = 7; }
 	static struct Data
 	{
 		Point point = Point(3);
@@ -5592,21 +5680,38 @@ T deserializeFromJsonString(T)(in char[] src) @safe
 	}
 	static struct Essential { @essential int x; }
 	
-	Data dst;
-	dst.map = ["k": 1];
-	assert(deserializeFromJsonString("{point: null, list: null, map: null}", dst));
-	assert(dst.point.x == 3);
-	assert(dst.list.length == 0);
-	assert(dst.map == ["k": 1]);
+	foreach (strict; [false, true])
+	{
+		Json5Builder builder;
+		builder.strict = strict;
+		Data dst;
+		dst.map = ["k": 1];
+		assert(builder.deserialize(builder.parse("{point: null, list: null, map: null}"), dst));
+		assert(dst.point.x == 3);
+		assert(dst.list.length == 0);
+		assert(dst.map == ["k": 1]);
+		assert(deserializeForTest!PointClass("null", strict) is null);
+		assert(deserializeForTest!(SumType!(int, string))("null", strict) == SumType!(int, string)(0));
+		assert(deserializeForTest!(SumType!(int, string))("'a'", strict) == SumType!(int, string)("a"));
+		assert(deserializeForTest!int("1.5", strict) == 1);
+		assert(deserializeForTest!bool("1", strict));
+		assertThrown!Exception(deserializeForTest!Essential("null", strict));
+		// Tupleの余分な要素は無視する
+		assert(deserializeForTest!(Tuple!(int, string))("[1, 'a', 2]", strict) == tuple(1, "a"));
+		// インスタンスがあれば、クラスのメンバーに書き込む
+		auto obj = new PointClass;
+		assert(builder.deserialize(builder.parse("{x: 1}"), obj));
+		assert(obj.x == 1);
+	}
+	// 空の文書も値がないものとして扱う
 	assert(deserializeFromJsonString!Point("").x == 7);
 	assert(deserializeFromJsonString!(string[])("").length == 0);
-	assertThrown!Exception(deserializeFromJsonString!Essential("null"));
 	
-	// Tupleの余分な要素は無視する
-	assert(deserializeFromJsonString!(Tuple!(int, string))("[1, 'a', 2]") == tuple(1, "a"));
 	// 必要な種類と実際の種類がメッセージから分かる
-	assert(deserializeFromJsonString!Point("1").collectExceptionMsg
+	assert(deserializeForTest!Point("1", true).collectExceptionMsg
 		== "Cannot deserialize: object is required, but the value is integer");
+	assert(deserializeForTest!int("'a'", true).collectExceptionMsg
+		== "Cannot deserialize: integer or uinteger or floating is required, but the value is string");
 }
 
 // @kindのキーの値が文字列でない場合は、SumTypeの判別に使用しない
