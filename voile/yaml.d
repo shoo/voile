@@ -6272,6 +6272,9 @@ public:
 	 *   連想配列、集約型、`Tuple`の足りない要素は変更しない。
 	 * - `true`: 例外を投げる。`bool`を返すオーバーロードは、代わりに`false`を返す。
 	 * 
+	 * 整数を基にした列挙型は、整数のほか、メンバーの名前と完全に一致する文字列からも変換する。
+	 * 一致するメンバーがない文字列は、値の種類が合わない場合と同じ扱いにする。
+	 * 
 	 * バイナリ型に与えたBase64URLの文字列が正しくない場合も同じで、既定では空にする。
 	 * 
 	 * `null`と`undefined`は値がないものとして扱い、`Tuple`を除いて種類の誤りとしない。
@@ -6292,6 +6295,26 @@ public:
 		{
 			src.dereference()._hasContents(strict, YamlType.string);
 			dst = src.get!U;
+		}
+		else static if (is(U == enum) && isIntegral!U)
+		{
+			if (src.dereference()._hasContents(strict,
+				YamlType.integer, YamlType.uinteger, YamlType.floating, YamlType.string)
+			 && src.dereference().type == YamlType.string)
+			{
+				dst = U.init;
+				try
+					dst = src.get!string.to!U;
+				catch (ConvException e)
+				{
+					if (strict)
+						throw e;
+				}
+			}
+			else
+			{
+				dst = src.get!U;
+			}
 		}
 		else static if (isIntegral!T)
 		{
@@ -11474,6 +11497,52 @@ version (unittest)
 	}
 }
 
+// 整数を基にした列挙型は、メンバーの名前からも変換できる
+@safe unittest
+{
+	import std.exception: assertThrown, collectExceptionMsg;
+	enum Color { red, blue, azure = blue }
+	static struct Proxy
+	{
+		static string to(Color v) @safe => v == Color.red ? "R" : "B";
+		static Color from(string v) @safe => v == "R" ? Color.red : Color.blue;
+	}
+	static struct Data
+	{
+		Color single = Color.blue;
+		Color[] list;
+		Color[string] map;
+		@convBy!Proxy Color proxied;
+	}
+	foreach (strict; [false, true])
+	{
+		assert(deserializeForTest!Color("'blue'", strict) == Color.blue);
+		assert(deserializeForTest!Color("'azure'", strict) == Color.blue);
+		assert(deserializeForTest!Color("1", strict) == Color.blue);
+		assert(deserializeForTest!Color("null", strict) == Color.red);
+		immutable src = "{single: 'red', list: ['blue', 1, 'red'], map: {k: 'blue'}, proxied: 'B'}";
+		assert(deserializeForTest!Data(src, strict)
+			== Data(Color.red, [Color.blue, Color.blue, Color.red], ["k": Color.blue], Color.blue));
+	}
+	// 一致しない名前
+	foreach (src; ["'green'", "'Blue'", "'blue '", "'1'", "''"])
+	{
+		assert(deserializeForTest!Color(src, false) == Color.red, src);
+		assertThrown!Exception(deserializeForTest!Color(src, true), src);
+		
+		YamlBuilder builder;
+		auto dst = Color.blue;
+		assert(builder.deserialize(builder.parse(src), dst), src);
+		assert(dst == Color.red, src);
+		builder.strict = true;
+		assert(!builder.deserialize(builder.parse(src), dst), src);
+	}
+	assert(deserializeForTest!Color("'green'", true).collectExceptionMsg
+		== "Color does not have a member named 'green'");
+	// エイリアスは参照先の値で判定する
+	assert(deserializeForTest!(Color[])("[&a blue, *a]", true) == [Color.blue, Color.blue]);
+}
+
 // 種類の異なる値は、既定では規定値とし、strictでは例外またはfalseになる
 @safe unittest
 {
@@ -11506,7 +11575,7 @@ version (unittest)
 	check(tuple(0, ""), "1", "1.5", "true", "'a'", "''", "{}", "{x: 1, y: 2}", "null", "[]");
 	check(tuple(1, ""), "[1]");
 	check(0, "true", "'a'", "[1]", "{x: 1}");
-	check(Color.red, "'blue'");
+	check(Color.red, "'green'");
 	check(false, "1.5", "[1]");
 	check("", "1", "true", "{x: 1}");
 	check((immutable(ubyte)[]).init, "1", "[1]");

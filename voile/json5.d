@@ -3849,6 +3849,9 @@ public:
 	 *   and missing elements of a Tuple are left unchanged.
 	 * - `true`: An exception is thrown. The overload that returns `bool` returns `false` instead.
 	 * 
+	 * An enum based on an integral type is converted from an integer, or from a string that exactly
+	 * matches the name of a member. An unknown name is treated as a mismatch.
+	 * 
 	 * A malformed Base64URL string for binary data also depends on `strict`. By default, the binary
 	 * becomes empty, and a type with `fromBinary` or `fromRepresentation` is left unchanged.
 	 * 
@@ -3869,6 +3872,26 @@ public:
 		{
 			src._hasContents(strict, JsonType.string);
 			dst = src.get!U;
+		}
+		else static if (is(U == enum) && isIntegral!U)
+		{
+			if (src._hasContents(strict,
+				JsonType.integer, JsonType.uinteger, JsonType.floating, JsonType.string)
+			 && src.type == JsonType.string)
+			{
+				dst = U.init;
+				try
+					dst = src.get!string.to!U;
+				catch (ConvException e)
+				{
+					if (strict)
+						throw e;
+				}
+			}
+			else
+			{
+				dst = src.get!U;
+			}
 		}
 		else static if (isIntegral!T)
 		{
@@ -5676,6 +5699,50 @@ version (unittest)
 	}
 }
 
+// 整数を基にした列挙型は、メンバーの名前からも変換できる
+@safe unittest
+{
+	import std.exception: assertThrown, collectExceptionMsg;
+	enum Color { red, blue, azure = blue }
+	static struct Proxy
+	{
+		static string to(Color v) @safe => v == Color.red ? "R" : "B";
+		static Color from(string v) @safe => v == "R" ? Color.red : Color.blue;
+	}
+	static struct Data
+	{
+		Color single = Color.blue;
+		Color[] list;
+		Color[string] map;
+		@convBy!Proxy Color proxied;
+	}
+	foreach (strict; [false, true])
+	{
+		assert(deserializeForTest!Color("'blue'", strict) == Color.blue);
+		assert(deserializeForTest!Color("'azure'", strict) == Color.blue);
+		assert(deserializeForTest!Color("1", strict) == Color.blue);
+		assert(deserializeForTest!Color("null", strict) == Color.red);
+		immutable src = "{single: 'red', list: ['blue', 1, 'red'], map: {k: 'blue'}, proxied: 'B'}";
+		assert(deserializeForTest!Data(src, strict)
+			== Data(Color.red, [Color.blue, Color.blue, Color.red], ["k": Color.blue], Color.blue));
+	}
+	// 一致しない名前
+	foreach (src; ["'green'", "'Blue'", "'blue '", "'1'", "''"])
+	{
+		assert(deserializeForTest!Color(src, false) == Color.red, src);
+		assertThrown!Exception(deserializeForTest!Color(src, true), src);
+		
+		Json5Builder builder;
+		auto dst = Color.blue;
+		assert(builder.deserialize(builder.parse(src), dst), src);
+		assert(dst == Color.red, src);
+		builder.strict = true;
+		assert(!builder.deserialize(builder.parse(src), dst), src);
+	}
+	assert(deserializeForTest!Color("'green'", true).collectExceptionMsg
+		== "Color does not have a member named 'green'");
+}
+
 // 種類の異なる値は、既定では規定値とし、strictでは例外またはfalseになる
 @safe unittest
 {
@@ -5708,7 +5775,7 @@ version (unittest)
 	check(tuple(0, ""), "1", "1.5", "true", "'a'", "''", "{}", "{x: 1, y: 2}", "null", "[]");
 	check(tuple(1, ""), "[1]");
 	check(0, "true", "'a'", "[1]", "{x: 1}");
-	check(Color.red, "'blue'");
+	check(Color.red, "'green'");
 	check(false, "1.5", "[1]");
 	check("", "1", "true", "{x: 1}");
 	check((immutable(ubyte)[]).init, "1", "[1]");
