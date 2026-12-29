@@ -422,7 +422,8 @@ private bin_t encasn1seq(in ubyte[] seq)
 private bin_t encasn1bn(in ubyte[] bn)
 {
 	auto bnsrc = bn[];
-	while (bnsrc.length > 0 && bnsrc[0] == 0x00)
+	// 空の整数は不正な符号化になるため、値が0でも1バイトは残す
+	while (bnsrc.length > 1 && bnsrc[0] == 0x00)
 		bnsrc = bnsrc[1..$];
 	return encasn1(0x02, bnsrc, true);
 }
@@ -2289,7 +2290,8 @@ static if (enableOpenSSLEngines)
 			ctxVerify.EVP_DigestVerifyInit(null, null, null, cast(EVP_PKEY*)pubKey._key);
 			auto res = ctxVerify.EVP_DigestVerify(signature.ptr, signature.length,
 				cast(ubyte*)message.ptr, message.length);
-			return res != 0;
+			// 失敗は0または負の値で返るため、1だけを成功とする
+			return res == 1;
 		}
 	}
 	
@@ -2676,7 +2678,8 @@ static if (enableOpenSSLEngines)
 			auto signDat = signature.convECDSASignBin2Der();
 			auto res = ctxVerify.EVP_PKEY_verify(signDat.ptr, signDat.length,
 				cast(ubyte*)message.ptr, message.length);
-			return res != 0;
+			// 失敗は0または負の値で返るため、1だけを成功とする
+			return res == 1;
 		}
 	}
 	///
@@ -3008,7 +3011,8 @@ static if (enableOpenSSLEngines)
 			// 検証
 			auto ret = ctxVerify.EVP_PKEY_verify(signature.ptr, signature.length,
 				cast(ubyte*)message.ptr, message.length);
-			return ret != 0;
+			// 失敗は0または負の値で返るため、1だけを成功とする
+			return ret == 1;
 		}
 		/***********************************************************************
 		 * 暗号化
@@ -8654,4 +8658,38 @@ bin_t convECDSASignBin2Der(in ubyte[] bin)
 		enforce(false, "Unsupported signature");
 	}
 	return null;
+}
+
+// 値が0の整数は、1バイトの0として符号化する
+@safe unittest
+{
+	ubyte[64] bin;
+	assert((() @trusted => convECDSASignBin2Der(bin[]))() == [0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00]);
+	bin[63] = 0x80;
+	assert((() @trusted => convECDSASignBin2Der(bin[]))() == [0x30, 0x07, 0x02, 0x01, 0x00, 0x02, 0x02, 0x00, 0x80]);
+	assert((() @trusted => convECDSASignDer2Bin(convECDSASignBin2Der(bin[])))() == bin[]);
+}
+
+// RかSが0の署名は、どの鍵でも検証に失敗する
+@system unittest
+{
+	import std.digest.sha: SHA256;
+	static void test(alias createPrivateKey, alias createPublicKey, alias TestVerifier)(size_t len)
+	{
+		auto pubKey = createPublicKey(createPrivateKey());
+		auto signR0 = new ubyte[len];
+		signR0[$ - 1] = 1;
+		auto signS0 = new ubyte[len];
+		signS0[len / 2 - 1] = 1;
+		foreach (sign; [new ubyte[len], signR0, signS0])
+		{
+			auto verifier = TestVerifier(pubKey);
+			verifier.update(cast(const(ubyte)[])"message");
+			assert(!verifier.verify(sign));
+		}
+	}
+	test!(createECDSAP256PrivateKey, createECDSAP256PublicKey, ECDSAP256Verifier!SHA256)(64);
+	test!(createECDSAP256KPrivateKey, createECDSAP256KPublicKey, ECDSAP256KVerifier!SHA256)(64);
+	test!(createECDSAP384PrivateKey, createECDSAP384PublicKey, ECDSAP384Verifier!SHA256)(96);
+	test!(createECDSAP521PrivateKey, createECDSAP521PublicKey, ECDSAP521Verifier!SHA256)(132);
 }
