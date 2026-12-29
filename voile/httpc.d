@@ -8,6 +8,7 @@
  * - `HttpMockServer` : 通信を含めて確認するためのテスト用サーバー
  * 
  * タイムアウトは `HttpClient.setTimeout` で設定できる。
+ * 実行中の `perform` は、 `HttpClient.cancel` で別のスレッドから中断できる。
  * 
  * ストリーム形式のレスポンスは、受信ハンドラを設定して `perform` を呼ぶと受信した順に処理できる。
  * - `setServerSentEventHandler` : Server-Sent Events(OpenAI互換APIなど)
@@ -25,10 +26,27 @@ import std.json : JSONValue, JSONType, JSONOptions, parseJSON;
 import std.logger : Logger;
 
 /*******************************************************************************
+ * `HttpClient.cancel` により中断した `HttpClient.perform` が送出する例外
+ * 
+ * 通信エラーやタイムアウトと区別できるように、 `std.net.curl` の例外とは継承関係を持たない。
+ * 通信エラーを伴う場合は、元の例外を `next` に持つ。
+ */
+class HttpCancelledException: Exception
+{
+	/***************************************************************************
+	 * コンストラクタ
+	 */
+	this(Throwable next = null, string file = __FILE__, size_t line = __LINE__) @safe pure nothrow @nogc
+	{
+		super("The request was cancelled.", file, line, next);
+	}
+}
+
+/*******************************************************************************
  * HTTPクライアントの基底クラス
  * 
  * 派生クラスは `performImpl` で通信を実装する。
- * 同一インスタンスを複数スレッドから同時に使用することはできない。
+ * `cancel` を除き、同一インスタンスを複数スレッドから同時に使用することはできない。
  */
 abstract class HttpClient
 {
@@ -188,6 +206,14 @@ private:
 	bool               _receiving;
 	bool               _receiveAborted;
 	size_t             _receivedLength;
+	shared bool        _cancelled;
+	
+	// ハンドラが送出した例外を隠さないように、それがある場合は中断を報告しない
+	void _checkCancelled(in StreamReceiver receiver) const @safe
+	{
+		if (cancelRequested && (receiver is null || receiver.thrown is null))
+			throw new HttpCancelledException;
+	}
 	
 	bool _hasHandler() const @safe
 	{
@@ -364,6 +390,18 @@ protected:
 	 *      通信に失敗した場合は例外
 	 */
 	abstract Response performImpl(Request req) @safe;
+	
+	/***************************************************************************
+	 * `cancel` により中断が指示されているか
+	 * 
+	 * 時間のかかる `performImpl` は定期的に確認し、 `true` であれば例外を投げて通信を終えること。
+	 * 投げた例外は `HttpCancelledException` に置き換えられ、その `next` に保持される。
+	 */
+	bool cancelRequested() const @safe nothrow @nogc
+	{
+		import core.atomic : atomicLoad;
+		return atomicLoad(_cancelled);
+	}
 	
 public:
 	/***************************************************************************
@@ -562,7 +600,8 @@ public:
 	 * HTTPのエラーステータスは例外にしないため、 `statusCode` で判定すること。
 	 * 
 	 * Throws:
-	 *      URL未設定の場合、通信に失敗した場合は例外
+	 *      URL未設定の場合、通信に失敗した場合は例外。
+	 *      `cancel` により中断した場合は `HttpCancelledException`
 	 */
 	void perform() @safe
 	{
@@ -571,13 +610,17 @@ public:
 		_response       = Response.init;
 		_receiveAborted = false;
 		_receivedLength = 0;
+		_checkCancelled(null);
 		enforce(_url.length > 0, "URL is not set.");
 		auto req = _createRequest();
 		StreamReceiver receiver;
 		if (_hasHandler)
 		{
 			receiver = new StreamReceiver(_chunkHandler, _lineHandler, _eventHandler, &_setResponseHead);
-			req.receive = &receiver.receive;
+			req.receive = (in Response head, scope const(ubyte)[] chunk)
+			{
+				return !cancelRequested && receiver.receive(head, chunk);
+			};
 		}
 		_logRequest(req);
 		Response res;
@@ -592,11 +635,17 @@ public:
 		try
 		{
 			res = performImpl(req);
+			_checkCancelled(receiver);
 			if (receiver !is null)
 				receiver.complete(res);
+			// 最後の行を渡したハンドラが中断を指示することがあるため、改めて確認する
+			_checkCancelled(receiver);
 		}
-		catch (Exception e)
+		catch (Exception ex)
 		{
+			Exception e = ex;
+			if (cancelRequested && cast(HttpCancelledException)ex is null)
+				e = new HttpCancelledException(ex);
 			if (_logger !is null)
 				_logger.warningf("HTTP %s Error: url=%s %s", _methodName(req.method), _maskUrl(req.url), e.msg);
 			// 受信途中の失敗でも、ステータスとヘッダに加えて、蓄積した本文を参照できるようにする
@@ -616,6 +665,41 @@ public:
 		_logResponse(req);
 		if (receiver !is null && receiver.thrown !is null)
 			throw receiver.thrown;
+	}
+	
+	/***************************************************************************
+	 * 実行中の `perform` を中断する
+	 * 
+	 * 別のスレッドや受信ハンドラから呼び出せる。 `perform` の終了は待たない。
+	 * 中断した `perform` は `HttpCancelledException` を投げる。
+	 * 応答をすべて受信していても、 `perform` が終わる前であれば中断とする。
+	 * 
+	 * 直前の指示を取りこぼさないように、中断した状態は `clearRequest` を呼ぶまで保つ。
+	 * その間の `perform` は、通信せずに `HttpCancelledException` を投げる。
+	 * 
+	 * 繰り返し実行するスレッドを確実に止めるには、終了のフラグを立ててから `cancel` を呼び、
+	 * 実行する側は `clearRequest` の後でフラグを確認してから `perform` を呼ぶこと。
+	 */
+	void cancel() @safe nothrow @nogc
+	{
+		import core.atomic : atomicStore;
+		atomicStore(_cancelled, true);
+	}
+	
+	///
+	@safe unittest
+	{
+		import std.exception : assertThrown;
+		auto client = new HttpClientDummy;
+		client.addDummyResponse("test");
+		client.url = "http://localhost/";
+		client.cancel();
+		assertThrown!HttpCancelledException(client.perform());
+		
+		// clearRequest で中断した状態を解除すると、再び実行できる
+		client.clearRequest();
+		client.url = "http://localhost/";
+		assert(client.performGet!string() == "test");
 	}
 	
 	/***************************************************************************
@@ -742,10 +826,13 @@ public:
 	 * 
 	 * URL、メソッド、リクエストヘッダ、本文、受信ハンドラ、前回のレスポンスを消去する。
 	 * 認証、プロキシ、リダイレクト、Cookie、ロガーの設定は保持する。
+	 * `cancel` により中断した状態も解除する。
 	 */
 	void clearRequest() @safe
 	{
+		import core.atomic : atomicStore;
 		enforce(!_receiving, "Cannot clear the request while receiving a response.");
+		atomicStore(_cancelled, false);
 		_setHandlers(null, null, null);
 		_receiveAborted = false;
 		_url         = null;
@@ -1226,6 +1313,163 @@ private ParsedCookie _parseSetCookie(string line) @safe
 	return ret;
 }
 
+// `std.net.curl` にないlibcurlのmultiインターフェースで、中断を確認しながら通信する
+private struct CurlMulti()
+{
+private:
+	import core.time : msecs;
+	import etc.c.curl : CURL, CURLcode, CURLM, CURLMcode, CURLMsg, CurlM;
+	import std.net.curl : Curl, CurlException;
+	
+	enum int waitMsecs = 50;
+	
+	static struct Api
+	{
+	extern (C):
+		CURLM* function() curl_multi_init;
+		CURLMcode function(CURLM*) curl_multi_cleanup;
+		CURLMcode function(CURLM*, CURL*) curl_multi_add_handle;
+		CURLMcode function(CURLM*, CURL*) curl_multi_remove_handle;
+		CURLMcode function(CURLM*, int*) curl_multi_perform;
+		CURLMcode function(CURLM*, void*, uint, int, int*) curl_multi_wait;
+		CURLMsg* function(CURLM*, int*) curl_multi_info_read;
+		const(char)* function(CURLcode) curl_easy_strerror;
+	}
+	
+	Api    _api;
+	CURLM* _multi;
+	
+	// 異なるlibcurlのハンドルを混在させないように、 `std.net.curl` と同じ順序で探す
+	static void* _findLibrary() @system
+	{
+		version (Windows)
+		{
+			import core.sys.windows.winbase : GetModuleHandleA, GetProcAddress;
+			if (GetProcAddress(GetModuleHandleA(null), "curl_global_init") !is null)
+				return GetModuleHandleA(null);
+			static immutable names = ["libcurl.dll", "curl.dll"];
+			foreach (name; names)
+			{
+				if (auto lib = GetModuleHandleA(name.ptr))
+					return lib;
+			}
+		}
+		else
+		{
+			import core.sys.posix.dlfcn : dlclose, dlopen, dlsym, RTLD_LAZY;
+			auto self = dlopen(null, RTLD_LAZY);
+			if (dlsym(self, "curl_global_init") !is null)
+				return self;
+			dlclose(self);
+			version (OSX)
+			{
+				static immutable names = ["libcurl.4.dylib"];
+			}
+			else
+			{
+				static immutable names = ["libcurl.so", "libcurl.so.4", "libcurl-gnutls.so.4",
+					"libcurl-nss.so.4", "libcurl.so.3"];
+			}
+			foreach (name; names)
+			{
+				if (auto lib = dlopen(name.ptr, RTLD_LAZY))
+					return lib;
+			}
+		}
+		return null;
+	}
+	
+	static void* _findSymbol(void* lib, const(char)* name) @system
+	{
+		version (Windows)
+		{
+			import core.sys.windows.winbase : GetProcAddress;
+			return cast(void*)GetProcAddress(lib, name);
+		}
+		else
+		{
+			import core.sys.posix.dlfcn : dlsym;
+			return dlsym(lib, name);
+		}
+	}
+	
+	// `Curl` はハンドルを公開していないため、フィールドから直接取得する
+	static CURL* _easyHandle(ref Curl curl) @system
+	{
+		import std.meta : staticIndexOf;
+		import std.traits : FieldNameTuple;
+		enum index = staticIndexOf!("handle", FieldNameTuple!Curl);
+		static assert(index >= 0 && is(typeof(Curl.tupleof[index]) == CURL*),
+			"std.net.curl.Curl has no accessible handle.");
+		return curl.tupleof[index];
+	}
+	
+	static void _check(CURLMcode code) @safe
+	{
+		import std.conv : text;
+		enforce!CurlException(code == CurlM.ok, text("Failed to perform the request: curl multi error ", code));
+	}
+	
+public:
+	@disable this(this);
+	
+	~this() @trusted
+	{
+		if (_multi !is null)
+			_api.curl_multi_cleanup(_multi);
+	}
+	
+	// `std.net.curl` がlibcurlを読み込んだ後に呼び出すこと
+	void initialize() @system
+	{
+		auto lib = _findLibrary();
+		enforce!CurlException(lib !is null, "Failed to find libcurl.");
+		foreach (i, F; typeof(Api.tupleof))
+		{
+			enum name = __traits(identifier, Api.tupleof[i]);
+			auto symbol = _findSymbol(lib, name);
+			enforce!CurlException(symbol !is null, "Couldn't load " ~ name ~ " from libcurl.");
+			_api.tupleof[i] = cast(F)symbol;
+		}
+		_multi = _api.curl_multi_init();
+		enforce!CurlException(_multi !is null, "Failed to initialize the curl multi handle.");
+	}
+	
+	// 通信の結果を返す。中断の指示があれば `HttpCancelledException` を投げる
+	CURLcode perform(ref Curl curl, scope bool delegate() @safe isCancelled) @system
+	{
+		import core.thread : Thread;
+		auto easy = _easyHandle(curl);
+		_check(_api.curl_multi_add_handle(_multi, easy));
+		scope (exit)
+			_api.curl_multi_remove_handle(_multi, easy);
+		while (true)
+		{
+			int running;
+			_check(_api.curl_multi_perform(_multi, &running));
+			if (running == 0)
+				break;
+			if (isCancelled())
+				throw new HttpCancelledException;
+			int count;
+			_check(_api.curl_multi_wait(_multi, null, 0, waitMsecs, &count));
+			// 名前解決中など、待つ対象のソケットがなければ直ちに戻ることがある
+			if (count == 0)
+				Thread.sleep(1.msecs);
+		}
+		int remaining;
+		auto msg = _api.curl_multi_info_read(_multi, &remaining);
+		enforce!CurlException(msg !is null, "Failed to get the result of the request.");
+		return msg.data.result;
+	}
+	
+	string errorText(CURLcode code) @system
+	{
+		import std.string : fromStringz;
+		return _api.curl_easy_strerror(code).fromStringz.idup;
+	}
+}
+
 /*******************************************************************************
  * `std.net.curl` を使用するHTTPクライアント
  * 
@@ -1261,6 +1505,8 @@ private:
 	}
 	
 	HTTP _http;
+	// 接続を再利用できるように、実行をまたいで保持する
+	CurlMulti!() _multi;
 	bool _userAgentChanged;
 	// 反映済みの値は、未設定に戻されたときに既定へ戻す
 	bool _operationTimeoutApplied;
@@ -1273,7 +1519,6 @@ protected:
 		import std.algorithm : sort;
 		import std.array : appender, array, replace;
 		import std.conv : text;
-		import std.typecons : No;
 		import std.uni : icmp;
 		import etc.c.curl : CurlError;
 		
@@ -1388,13 +1633,14 @@ protected:
 		foreach (cookie; req.newCookies)
 			_http.handle.set(CurlOption.cookielist, _netscapeCookie(cookie));
 		
+		CurlOption methodOption;
 		final switch (req.method)
 		{
 		case Method.get:
-			_http.method = HTTP.Method.get;
+			methodOption = CurlOption.httpget;
 			break;
 		case Method.post:
-			_http.method = HTTP.Method.post;
+			methodOption = CurlOption.post;
 			// ポインタがnullだとlibcurlが標準入力から本文を読むため、空でも有効なポインタを渡す
 			static immutable ubyte[1] emptyBuffer = [0];
 			auto postData = req.content.length > 0 ? req.content : emptyBuffer[0 .. 0];
@@ -1402,9 +1648,16 @@ protected:
 			_http.setPostData(postData, req.header("Content-Type"));
 			break;
 		}
+		_http.handle.set(methodOption, 1L);
+		scope (exit)
+			_http.handle.clear(methodOption);
 		if (req.receive is null)
 		{
-			_http.perform();
+			const code = _multi.perform(_http.handle, &cancelRequested);
+			if (code == CurlError.operation_timedout)
+				throw new CurlTimeoutException(_multi.errorText(code));
+			if (code != CurlError.ok)
+				throw new CurlException(_multi.errorText(code));
 		}
 		else
 		{
@@ -1415,7 +1668,7 @@ protected:
 				aborted = !receive(head, chunk);
 				return !aborted;
 			};
-			const code = _http.perform(No.throwOnError);
+			const code = _multi.perform(_http.handle, &cancelRequested);
 			// 受信ハンドラによる中断も libcurl はエラーとするため区別する
 			// タイムアウトの例外の型は、受信ハンドラがない場合と合わせる
 			if (code == CurlError.operation_timedout && !aborted)
@@ -1447,6 +1700,7 @@ public:
 		_http = inst;
 		// 空のファイル名を指定すると、ファイルを使わずにCookieの管理が有効になる
 		_http.handle.set(CurlOption.cookiefile, "");
+		_multi.initialize();
 	}
 }
 
@@ -3005,4 +3259,157 @@ auto createHttpMockServer()()
 	server.addStreamResponse(["ij"]);
 	client.setTimeout(Duration.max, Duration.max, Duration.max);
 	assert(client.performGet!string() == "ij");
+}
+
+// Dummyでの中断。状態の保持と解除、ハンドラからの中断
+@safe unittest
+{
+	import std.exception : assertThrown, collectException, collectExceptionMsg;
+	auto client = new HttpClientDummy;
+	client.url = "http://localhost/";
+	client.addDummyResponse("a");
+	client.cancel();
+	// 解除するまで失敗し続け、応答の消費もリクエストの記録もしない
+	assertThrown!HttpCancelledException(client.perform());
+	assertThrown!HttpCancelledException(client.performGet!string());
+	assert(client.getRequests.length == 0);
+	client.clearRequest();
+	client.url = "http://localhost/";
+	assert(client.performGet!string() == "a");
+	
+	// 受信中に中断すると、以降の本文を渡さない
+	string[] lines;
+	client.setResponseLineHandler((line)
+	{
+		lines ~= line.idup;
+		client.cancel();
+		return true;
+	});
+	client.addDummyStreamResponse(["a\n", "b\n"], ["X-A": "1"]);
+	assertThrown!HttpCancelledException(client.perform());
+	assert(lines == ["a"]);
+	assert(client.statusCode == 200);
+	assert(client.responseHeader("x-a") == "1");
+	
+	// 改行のない最後の行を渡したところで中断しても、例外にする
+	void reset(bool delegate(scope const(char)[]) @safe handler)
+	{
+		client.clearRequest();
+		client.url = "http://localhost/";
+		client.setResponseLineHandler(handler);
+	}
+	reset((line)
+	{
+		client.cancel();
+		return true;
+	});
+	client.addDummyResponse("a");
+	assertThrown!HttpCancelledException(client.perform());
+	
+	// ハンドラが送出した例外を優先する
+	reset((line)
+	{
+		client.cancel();
+		enforce(false, "handler");
+		return true;
+	});
+	client.addDummyResponse("a\n");
+	assert(collectExceptionMsg!Exception(client.perform()) == "handler");
+	
+	// 通信エラーを伴う場合は、元の例外を保持する
+	static class FailClient: HttpClient
+	{
+		protected override Response performImpl(Request req) @safe
+		{
+			cancel();
+			throw new Exception("network");
+		}
+	}
+	auto failClient = new FailClient;
+	failClient.url = "http://localhost/";
+	auto e = collectException!HttpCancelledException(failClient.perform());
+	assert(e !is null);
+	assert(e.next !is null && e.next.msg == "network");
+}
+
+// curlでの中断。応答待ち、再利用した接続、受信の途中
+@system unittest
+{
+	import core.thread : Thread;
+	import core.time : msecs, seconds, MonoTime;
+	import std.exception : assertThrown;
+	import std.socket : InternetAddress, TcpSocket;
+	// 接続は受け付けるが、応答しないサーバー
+	auto listener = new TcpSocket;
+	scope (exit)
+		listener.close();
+	listener.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+	listener.listen(1);
+	auto server = createHttpMockServer();
+	scope (exit)
+		server.close();
+	auto client = createHttpClientCurl();
+	client.setProxy("");
+	client.setTimeout(30.seconds);
+	
+	void checkCancelled()
+	{
+		auto canceller = new Thread(
+		{
+			Thread.sleep(200.msecs);
+			client.cancel();
+		});
+		canceller.start();
+		scope (exit)
+			canceller.join();
+		const start = MonoTime.currTime;
+		assertThrown!HttpCancelledException(client.perform());
+		// 時間切れより十分に短ければ、中断により終わったといえる
+		assert(MonoTime.currTime - start < 10.seconds);
+	}
+	
+	// 応答待ち
+	client.url = "http://127.0.0.1:" ~ listener.localAddress.toPortString;
+	checkCancelled();
+	assertThrown!HttpCancelledException(client.perform());
+	
+	// 解除後の実行と、接続の再利用
+	client.clearRequest();
+	client.url = server.url;
+	server.addResponse("a", ["Set-Cookie": "k=v"]);
+	server.addResponse("b");
+	assert(client.performGet!string() == "a");
+	assert(client.performGet!string() == "b");
+	
+	// 再利用した接続で、ハンドラなしの受信の途中
+	server.addStreamResponse(["c"], null, false);
+	checkCancelled();
+	auto reqs = server.getRequests;
+	assert(reqs.length == 3);
+	assert(reqs[0].connection == reqs[1].connection);
+	assert(reqs[0].connection == reqs[2].connection);
+	
+	// ハンドラありの受信の途中
+	client.clearRequest();
+	client.url = server.url;
+	string received;
+	client.setResponseChunkHandler((chunk)
+	{
+		received ~= cast(const(char)[])chunk;
+		return true;
+	});
+	server.addStreamResponse(["d"], null, false);
+	checkCancelled();
+	assert(received == "d");
+	assert(client.statusCode == 200);
+	
+	// 中断した後も、Cookieを保持して実行できる
+	client.clearRequest();
+	client.url = server.url;
+	server.addResponse("e");
+	assert(client.performGet!string() == "e");
+	assert(server.getRequests[$ - 1].header("Cookie") == "k=v");
+	
+	// 接続が残った状態で破棄できる
+	destroy(client);
 }
