@@ -4045,9 +4045,10 @@ public:
 				size_t kindIdx = -1;
 				static if (kinds.length)
 				{
-					foreach (i, ref e; src._reqObj.byKeyValue)
+					// 復元する型を選ぶため、オブジェクト内のキーの位置ではなく、kinds(=Types)の番号を記録する
+					foreach (ref e; src._reqObj.byKeyValue)
 					{
-						foreach (kind; kinds)
+						foreach (i, kind; kinds)
 						{
 							if (e.key.value[] == kind.key
 							 && e.value.type == JsonType.string
@@ -5905,4 +5906,24 @@ version (unittest)
 	
 	auto dat = deserializeFromJsonString!KindB(`{m: {"$type": 1}}`);
 	assert(dat.m.match!((int[string] v) => v == ["$type": 1], _ => false));
+}
+
+// SumTypeは、@kindのキーの位置によらず、@kindの値に対応する型として復元する
+@safe unittest
+{
+	@kind("k1") static struct K1 { int a; }
+	@kind("k2") static struct K2 { int b; }
+	@kind("type", "k3") static struct K3 { int c; }
+	alias ST = SumType!(int, K1, K2, K3);
+	
+	foreach (strict; [false, true])
+	{
+		assert(deserializeForTest!ST(`{"$type": "k1", a: 3}`, strict) == ST(K1(3)));
+		assert(deserializeForTest!ST(`{"$type": "k2", b: 3}`, strict) == ST(K2(3)));
+		assert(deserializeForTest!ST(`{b: 3, "$type": "k2"}`, strict) == ST(K2(3)));
+		assert(deserializeForTest!ST(`{x: 0, y: 0, z: 0, "$type": "k1", a: 3}`, strict) == ST(K1(3)));
+		assert(deserializeForTest!ST(`{"type": "k3", c: 3}`, strict) == ST(K3(3)));
+	}
+	foreach (src; [ST(1), ST(K1(1)), ST(K2(2)), ST(K3(3))])
+		assert(deserializeFromJsonString!ST(serializeToJsonString(src)) == src);
 }
