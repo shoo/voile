@@ -28,4 +28,5 @@ testcases/*/*
 !testcases/*/.test_opts
 !testcases/*/.run_opts
 docs
+!.gendoc/docs
 cov
