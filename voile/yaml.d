@@ -3613,8 +3613,9 @@ private:
 	 * 現在行（改行まで）にblockマッピングのキー/値セパレータとなる`:`が
 	 * 存在するかどうかを判定する（コロン先読み）
 	 * 
-	 * シングル/ダブルクォートの範囲は内容として読み飛ばし、その中の`:`は
-	 * セパレータ候補としてカウントしない。空白直前の`#`はコメント開始とみなし、
+	 * 先頭から始まるシングル/ダブルクォートの範囲は内容として読み飛ばし、その中の`:`は
+	 * セパレータ候補としてカウントしない。先頭以外の`'`と`"`は、plainスカラーの
+	 * 内容（`it's`など）であり、クォートの開始とはみなさない。空白直前の`#`はコメント開始とみなし、
 	 * それ以降は走査しない（コメント内の`:`を誤検出しないため）。
 	 * 本実装ではキーは単一行のみを対象とする簡略化を採用しているため、
 	 * 改行に到達した時点で「この行にはコロンなし」として`false`を返す。
@@ -3631,16 +3632,25 @@ private:
 			immutable c = src[i];
 			if (c == '\n' || c == '\r')
 				return false;
-			if (c == '\'')
+			if (i == 0 && c == '\'')
 			{
 				i++;
-				while (i < src.length && src[i] != '\n' && src[i] != '\r' && src[i] != '\'')
+				while (i < src.length && src[i] != '\n' && src[i] != '\r')
+				{
+					if (src[i] == '\'')
+					{
+						// `''`はエスケープされた`'`であり、クォートの終端ではない
+						if (i + 1 >= src.length || src[i + 1] != '\'')
+							break;
+						i++;
+					}
 					i++;
+				}
 				if (i < src.length && src[i] == '\'')
 					i++;
 				continue;
 			}
-			if (c == '"')
+			if (i == 0 && c == '"')
 			{
 				i++;
 				while (i < src.length && src[i] != '\n' && src[i] != '\r' && src[i] != '"')
@@ -8071,6 +8081,27 @@ T deserializeFromYamlString(T)(in char[] src) @safe
 	assert(!builder.lineHasMappingColonImpl("no colon here\nkey: value"));
 	assert(!builder.lineHasMappingColonImpl("# key: value"));
 	assert(!builder.lineHasMappingColonImpl("value # trailing: comment"));
+	// 先頭以外の引用符は、クォートの開始とはみなさない
+	assert(builder.lineHasMappingColonImpl("it's: value"));
+	assert(builder.lineHasMappingColonImpl(`a"b: value`));
+	assert(!builder.lineHasMappingColonImpl("it's # a: b"));
+	// 先頭のクォートの中の`:`は、エスケープされた引用符の後ろでもセパレータではない
+	assert(builder.lineHasMappingColonImpl("'it''s: x': value"));
+	assert(!builder.lineHasMappingColonImpl("'it''s: x'"));
+	assert(!builder.lineHasMappingColonImpl("''': '"));
+	assert(!builder.lineHasMappingColonImpl(`"a\": b"`));
+}
+
+// 途中に引用符を含むキーを読み込み、出力しても元に戻る
+@safe unittest
+{
+	assert(deserializeFromYamlString!(int[string])("it's: 1\na\"b: 2\n") == ["it's": 1, "a\"b": 2]);
+	assert(deserializeFromYamlString!(int[string][])("- it's: 1\n  b: 2\n") == [["it's": 1, "b": 2]]);
+	foreach (str; ["it's", "a\"b", "a'", "a\"", "'a", "\"a", "'", "\"", "''", "a' 'b", "': ", "\": "])
+	{
+		assert(deserializeFromYamlString!(int[string])(serializeToYamlString([str: 1])) == [str: 1], str);
+		assert(deserializeFromYamlString!(string[string])(serializeToYamlString(["k": str])) == ["k": str], str);
+	}
 }
 
 // skipBlankAndCommentLinesImpl - 空行・コメント行の読み飛ばし
