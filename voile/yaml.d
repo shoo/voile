@@ -23,7 +23,7 @@
  */
 module voile.yaml;
 
-import std.algorithm  : map, filter, among, startsWith, endsWith, canFind, joiner, move;
+import std.algorithm  : map, filter, among, any, startsWith, endsWith, canFind, joiner, move;
 import std.array      : Appender, appender, join, split;
 import std.conv       : to, text, parse, ConvException;
 import std.conv;
@@ -3613,8 +3613,9 @@ private:
 	 * 現在行（改行まで）にblockマッピングのキー/値セパレータとなる`:`が
 	 * 存在するかどうかを判定する（コロン先読み）
 	 * 
-	 * シングル/ダブルクォートの範囲は内容として読み飛ばし、その中の`:`は
-	 * セパレータ候補としてカウントしない。空白直前の`#`はコメント開始とみなし、
+	 * 先頭から始まるシングル/ダブルクォートの範囲は内容として読み飛ばし、その中の`:`は
+	 * セパレータ候補としてカウントしない。先頭以外の`'`と`"`は、plainスカラーの
+	 * 内容（`it's`など）であり、クォートの開始とはみなさない。空白直前の`#`はコメント開始とみなし、
 	 * それ以降は走査しない（コメント内の`:`を誤検出しないため）。
 	 * 本実装ではキーは単一行のみを対象とする簡略化を採用しているため、
 	 * 改行に到達した時点で「この行にはコロンなし」として`false`を返す。
@@ -3631,16 +3632,25 @@ private:
 			immutable c = src[i];
 			if (c == '\n' || c == '\r')
 				return false;
-			if (c == '\'')
+			if (i == 0 && c == '\'')
 			{
 				i++;
-				while (i < src.length && src[i] != '\n' && src[i] != '\r' && src[i] != '\'')
+				while (i < src.length && src[i] != '\n' && src[i] != '\r')
+				{
+					if (src[i] == '\'')
+					{
+						// `''`はエスケープされた`'`であり、クォートの終端ではない
+						if (i + 1 >= src.length || src[i + 1] != '\'')
+							break;
+						i++;
+					}
 					i++;
+				}
 				if (i < src.length && src[i] == '\'')
 					i++;
 				continue;
 			}
-			if (c == '"')
+			if (i == 0 && c == '"')
 			{
 				i++;
 				while (i < src.length && src[i] != '\n' && src[i] != '\r' && src[i] != '"')
@@ -4546,30 +4556,58 @@ private:
 	/***************************************************************************
 	 * 与えられた文字列が、プレーンスカラーとして安全に出力できるかどうかを判定する
 	 * 
-	 * `raw`が未設定の場合（`make()`等による新規構築値を想定）の簡易フォールバック用の
-	 * 安全確認であり、YAML仕様上の完全なプレーンスカラー安全性判定ではない
-	 * （厳密な安全性判定は値構築・シリアライズ側の責務とする）。
-	 * 改行やBOMを含む・インジケータ文字で始まる・`": "`や行末`" #"`を含む・
-	 * 空文字列である、のいずれかに該当する場合は安全でないと判定する。
+	 * 出力した内容を読み直したときに、文字列の一部が失われたり、構文の区切りと
+	 * 解釈されたりする場合は、安全でないと判定する。
+	 * 数値や真偽値など、文字列以外の型に解決されるかどうかは判定しない。
+	 * 値として出力する場合は`isResolvedAsStringImpl`もあわせて確認すること。
 	 * Params:
-	 *      s = 判定対象の文字列
+	 *      s             = 判定対象の文字列
+	 *      inFlowContext = フローコレクション（`[...]`/`{...}`）内に出力するかどうか
 	 * Returns:
 	 *      プレーンスカラーとして安全に出力できる場合`true`
 	 */
-	bool isSafePlainScalarContentImpl(in char[] s) const @safe
+	bool isSafePlainScalarContentImpl(in char[] s, bool inFlowContext) const @safe
 	{
 		if (s.length == 0)
 			return false;
-		if (s.canFind('\n') || s.canFind("\uFEFF"))
+		if (s.canFind('\n') || s.canFind('\r') || s.canFind("\uFEFF"))
 			return false;
 		if (s[0].among('-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*',
-				'!', '|', '>', '\'', '"', '%', '@', '`', ' '))
+				'!', '|', '>', '\'', '"', '%', '@', '`', ' ', '\t'))
 		{
 			return false;
 		}
-		if (s.canFind(": ") || s.endsWith(":") || s.canFind(" #"))
+		if (s[$ - 1].among(':', ' ', '\t'))
+			return false;
+		if (s.canFind(": ") || s.canFind(":\t") || s.canFind(" #") || s.canFind("\t#"))
+			return false;
+		// 行頭に出力されると、ドキュメントの終端と解釈される
+		if (s.startsWith("...") && (s.length == 3 || isSpaceOrEolImpl(s[3])))
+			return false;
+		if (inFlowContext && s.any!(c => c.among(',', '[', ']', '{', '}') != 0))
 			return false;
 		return true;
+	}
+	
+	/***************************************************************************
+	 * プレーンスカラーとして出力した値が、読み直したときに文字列へ解決されるかどうかを判定する
+	 * 
+	 * 読み込み側と判定が食い違わないように、`resolveScalarTypeImpl`の結果を使用する。
+	 * マッピングのキーは型を解決せずに読み込まれるため、この判定は不要である。
+	 * Params:
+	 *      s = 判定対象の文字列
+	 * Returns:
+	 *      文字列に解決される場合`true`、数値・真偽値・nullに解決される場合`false`
+	 */
+	bool isResolvedAsStringImpl(in char[] s) const @safe
+	{
+		// 数値以外で文字列に解決されないのは、5文字以下の`false`などだけである。
+		// 型の解決はメモリを割り当てるため、必ず文字列になるものは先に除く。
+		if (s.length > 5 && !isDigit(s[0]) && !s[0].among('+', '-', '.'))
+			return true;
+		YamlBuilder builder;
+		YamlValue resolved;
+		return builder.resolveScalarTypeImpl(resolved, s) == YamlType.string;
 	}
 	
 	/***************************************************************************
@@ -4692,7 +4730,8 @@ private:
 	 * 
 	 * `raw`が非空であれば無条件でそのまま出力する。空の場合は`style`に応じて
 	 * 再構成する。プレーンスタイル・シングルクォートスタイルで改行やBOMを含む等
-	 * 安全に出力できない内容の場合は、値を破壊しないようダブルクォートへ
+	 * 安全に出力できない内容の場合や、プレーンスタイルで`123`や`true`のように
+	 * 文字列以外の型に解決される場合は、値を破壊しないようダブルクォートへ
 	 * 自動的にフォールバックする。`escapeNonAscii`は`raw`が空でダブル
 	 * クォートとして出力する場合にのみ影響する（`raw`優先時・plain/
 	 * シングルクォートで安全に出力できる場合は素通しする）。
@@ -4703,9 +4742,11 @@ private:
 	 *      newline        = 改行文字列
 	 *      indentLevel    = 現在のインデントレベル（ブロックスカラーで使用）
 	 *      escapeNonAscii = ASCII範囲外をエスケープするか（既定: `false`）
+	 *      inFlowContext  = フローコレクション内に出力するか（既定: `false`）
 	 */
 	void putYamlStringImpl(OutputRange)(ref OutputRange dst, ref const(YamlValue.YamlString) strVal,
-		in char[] indent, in char[] newline, size_t indentLevel, bool escapeNonAscii = false) const @safe
+		in char[] indent, in char[] newline, size_t indentLevel, bool escapeNonAscii = false,
+		bool inFlowContext = false) const @safe
 	{
 		if (strVal.raw.length > 0)
 		{
@@ -4715,7 +4756,8 @@ private:
 		final switch (strVal.style)
 		{
 		case ScalarStyle.plain:
-			if (isSafePlainScalarContentImpl(strVal.value[]))
+			if (isSafePlainScalarContentImpl(strVal.value[], inFlowContext)
+			 && isResolvedAsStringImpl(strVal.value[]))
 			{
 				put(dst, strVal.value[]);
 			}
@@ -4727,7 +4769,8 @@ private:
 			}
 			break;
 		case ScalarStyle.singleQuoted:
-			if (strVal.value[].canFind('\n') || strVal.value[].canFind("\uFEFF"))
+			if (strVal.value[].canFind('\n') || strVal.value[].canFind('\r')
+			 || strVal.value[].canFind("\uFEFF"))
 			{
 				put(dst, '"');
 				putYamlDoubleQuotedContentImpl(dst, strVal.value[], escapeNonAscii);
@@ -5051,19 +5094,22 @@ private:
 	 * キーには`raw`フィールドが無いため、常に`style`から再構成する。
 	 * plain/シングルクォートで安全に出力できない内容(改行を含む等)は
 	 * ダブルクォートへ自動的にフォールバックする(`putYamlStringImpl`の
-	 * 対応する分岐と同じ方針)。キーはliteral/foldedスタイルを取り得ない前提とする。
+	 * 対応する分岐と同じ方針)。ただし、キーは常に文字列として読み込まれるため、
+	 * `123`や`true`のような内容でもplainのまま出力する。
+	 * キーはliteral/foldedスタイルを取り得ない前提とする。
 	 * Params:
 	 *      dst            = 出力先
 	 *      key            = 出力対象のキー
 	 *      escapeNonAscii = ASCII範囲外をエスケープするか（既定: `false`）
+	 *      inFlowContext  = フローコレクション内に出力するか（既定: `false`）
 	 */
 	void putYamlKeyImpl(OutputRange)(ref OutputRange dst, ref const(YamlValue.YamlKey) key,
-		bool escapeNonAscii = false) const @safe
+		bool escapeNonAscii = false, bool inFlowContext = false) const @safe
 	{
 		final switch (key.style)
 		{
 		case ScalarStyle.plain:
-			if (isSafePlainScalarContentImpl(key.value[]))
+			if (isSafePlainScalarContentImpl(key.value[], inFlowContext))
 			{
 				put(dst, key.value[]);
 			}
@@ -5075,7 +5121,8 @@ private:
 			}
 			break;
 		case ScalarStyle.singleQuoted:
-			if (key.value[].canFind('\n') || key.value[].canFind("\uFEFF"))
+			if (key.value[].canFind('\n') || key.value[].canFind('\r')
+			 || key.value[].canFind("\uFEFF"))
 			{
 				put(dst, '"');
 				putYamlDoubleQuotedContentImpl(dst, key.value[], escapeNonAscii);
@@ -5164,9 +5211,11 @@ private:
 	 *      newline        = 改行文字列
 	 *      indentLevel    = 現在のインデントレベル
 	 *      escapeNonAscii = ASCII範囲外をエスケープするか（既定: `false`）
+	 *      inFlowContext  = フローコレクション内に出力するか（既定: `false`）
 	 */
 	void putYamlFlowNodeImpl(OutputRange)(ref OutputRange dst, ref const(YamlValue) value,
-		in char[] indent, in char[] newline, size_t indentLevel, bool escapeNonAscii = false) const @safe
+		in char[] indent, in char[] newline, size_t indentLevel, bool escapeNonAscii = false,
+		bool inFlowContext = false) const @safe
 	{
 		if (!value._anchor.isNull || !value._tag.isNull)
 		{
@@ -5182,7 +5231,7 @@ private:
 			put(dst, value.asAlias.value[]);
 			break;
 		case YamlType.string:
-			putYamlStringImpl(dst, value.asString, indent, newline, indentLevel, escapeNonAscii);
+			putYamlStringImpl(dst, value.asString, indent, newline, indentLevel, escapeNonAscii, inFlowContext);
 			break;
 		case YamlType.integer:
 			putYamlIntegerImpl(dst, value.asInteger);
@@ -5244,7 +5293,7 @@ private:
 			{
 				if (i > 0)
 					put(dst, ", ");
-				putYamlFlowNodeImpl(dst, elem, indent, newline, indentLevel, escapeNonAscii);
+				putYamlFlowNodeImpl(dst, elem, indent, newline, indentLevel, escapeNonAscii, true);
 			}
 			if (seq.trailingComma)
 				put(dst, ",");
@@ -5256,7 +5305,7 @@ private:
 			{
 				putYamlCommentLinesImpl(dst, elem._comments, indent, newline, indentLevel + 1);
 				put(dst, indent.repeat(indentLevel + 1));
-				putYamlFlowNodeImpl(dst, elem, indent, newline, indentLevel + 1, escapeNonAscii);
+				putYamlFlowNodeImpl(dst, elem, indent, newline, indentLevel + 1, escapeNonAscii, true);
 				if (i + 1 != seq.value.length || seq.trailingComma)
 					put(dst, ",");
 				putYamlTrailingCommentImpl(dst, elem._comments);
@@ -5307,9 +5356,9 @@ private:
 				if (!first)
 					put(dst, ", ");
 				first = false;
-				putYamlKeyImpl(dst, itm.key, escapeNonAscii);
+				putYamlKeyImpl(dst, itm.key, escapeNonAscii, true);
 				put(dst, ": ");
-				putYamlFlowNodeImpl(dst, itm.value, indent, newline, indentLevel, escapeNonAscii);
+				putYamlFlowNodeImpl(dst, itm.value, indent, newline, indentLevel, escapeNonAscii, true);
 			}
 			if (mapping.trailingComma)
 				put(dst, ",");
@@ -5324,9 +5373,9 @@ private:
 					continue;
 				putYamlCommentLinesImpl(dst, itm.value._comments, indent, newline, indentLevel + 1);
 				put(dst, indent.repeat(indentLevel + 1));
-				putYamlKeyImpl(dst, itm.key, escapeNonAscii);
+				putYamlKeyImpl(dst, itm.key, escapeNonAscii, true);
 				put(dst, ": ");
-				putYamlFlowNodeImpl(dst, itm.value, indent, newline, indentLevel + 1, escapeNonAscii);
+				putYamlFlowNodeImpl(dst, itm.value, indent, newline, indentLevel + 1, escapeNonAscii, true);
 				if (i + 1 != n || mapping.trailingComma)
 					put(dst, ",");
 				putYamlTrailingCommentImpl(dst, itm.value._comments);
@@ -8032,6 +8081,27 @@ T deserializeFromYamlString(T)(in char[] src) @safe
 	assert(!builder.lineHasMappingColonImpl("no colon here\nkey: value"));
 	assert(!builder.lineHasMappingColonImpl("# key: value"));
 	assert(!builder.lineHasMappingColonImpl("value # trailing: comment"));
+	// 先頭以外の引用符は、クォートの開始とはみなさない
+	assert(builder.lineHasMappingColonImpl("it's: value"));
+	assert(builder.lineHasMappingColonImpl(`a"b: value`));
+	assert(!builder.lineHasMappingColonImpl("it's # a: b"));
+	// 先頭のクォートの中の`:`は、エスケープされた引用符の後ろでもセパレータではない
+	assert(builder.lineHasMappingColonImpl("'it''s: x': value"));
+	assert(!builder.lineHasMappingColonImpl("'it''s: x'"));
+	assert(!builder.lineHasMappingColonImpl("''': '"));
+	assert(!builder.lineHasMappingColonImpl(`"a\": b"`));
+}
+
+// 途中に引用符を含むキーを読み込み、出力しても元に戻る
+@safe unittest
+{
+	assert(deserializeFromYamlString!(int[string])("it's: 1\na\"b: 2\n") == ["it's": 1, "a\"b": 2]);
+	assert(deserializeFromYamlString!(int[string][])("- it's: 1\n  b: 2\n") == [["it's": 1, "b": 2]]);
+	foreach (str; ["it's", "a\"b", "a'", "a\"", "'a", "\"a", "'", "\"", "''", "a' 'b", "': ", "\": "])
+	{
+		assert(deserializeFromYamlString!(int[string])(serializeToYamlString([str: 1])) == [str: 1], str);
+		assert(deserializeFromYamlString!(string[string])(serializeToYamlString(["k": str])) == ["k": str], str);
+	}
 }
 
 // skipBlankAndCommentLinesImpl - 空行・コメント行の読み飛ばし
@@ -9464,6 +9534,66 @@ T deserializeFromYamlString(T)(in char[] src) @safe
 		builder.putYamlStringImpl(app, val, "  ", "\n", 0);
 		assert(app.data == "\"\"");
 	}
+}
+
+// 文字列以外の型や構文の区切りと解釈される文字列は、引用符を付けて出力し、読み直すと元に戻る
+@safe unittest
+{
+	static struct Child
+	{
+		string str;
+		int num;
+	}
+	static struct Data
+	{
+		string[] block;
+		@singleLineAry string[] flow;
+		@singleLineMap Child child;
+		@scalarStyle(ScalarStyle.singleQuoted) string single;
+	}
+	foreach (str; ["123", "+1", "1.5", "1.", "1e5", "0x1A", "0o17", "017", "0b101", "18446744073709551615",
+		"true", "True", "false", "FALSE", "yes", "no", "on", "off", "null", "~", ".inf", "+.inf", ".nan",
+		"a\rb", "\r", "\ta", "a\t", "a ", " ", "a:\tb", "a: b", "a:", "a\t#b", "a #b", "...", "... a"])
+	{
+		assert(serializeToYamlString(str).startsWith(`"`), str);
+		assert(deserializeFromYamlString!string(serializeToYamlString(str)) == str, str);
+		auto data = Data([str, "z"], [str, "z"], Child(str, 1), str);
+		assert(deserializeFromYamlString!Data(serializeToYamlString(data)) == data, str);
+	}
+	// 引用符が不要な文字列は、引用符を付けずに出力する
+	foreach (str; ["abc", "1.2.3", "192.168.0.1", "2024-01-01", "0x", "0b2", "truely", "nullable", ".infinity",
+		"it's", "a\tb", "a:b", "a#b", "....", "a,b", "a[", "a]", "a{", "a}"])
+	{
+		assert(serializeToYamlString(str) == str, str);
+		auto data = Data([str, "z"], [str, "z"], Child(str, 1), str);
+		assert(deserializeFromYamlString!Data(serializeToYamlString(data)) == data, str);
+	}
+	assert(serializeToYamlString(Data(["a,b"], ["a,b"], Child("a}", 1), "a\rb"))
+		== "block:\n  - a,b\nflow: [\"a,b\",]\nchild: {str: \"a}\", num: 1,}\nsingle: \"a\\rb\"\n");
+}
+
+// 構文の区切りと解釈されるキーは引用符を付けて出力し、読み直すと元に戻る
+@safe unittest
+{
+	foreach (str; ["a\rb", "\r", "\ta", "a\t", "a ", "a:\tb", "a\t#b", "...", "... a", "a,b", "a]", "{", "123", "true"])
+	{
+		foreach (style; [ScalarStyle.plain, ScalarStyle.singleQuoted, ScalarStyle.doubleQuoted])
+		{
+			foreach (inFlowContext; [false, true])
+			{
+				YamlBuilder builder;
+				auto app = appender!string;
+				auto key = YamlValue.YamlKey(builder.allocStr(str));
+				key.style = style;
+				builder.putYamlKeyImpl(app, key, false, inFlowContext);
+				auto src = inFlowContext ? "{" ~ app.data ~ ": 1}" : app.data ~ ": 1";
+				assert(builder.parse(src).getValue!int(str) == 1, src);
+			}
+		}
+	}
+	// キーは型を解決せずに読み込まれるため、引用符の有無はスタイルだけで決まる
+	assert(serializeToYamlString(["123": 1]) == "123: 1\n");
+	assert(serializeToYamlString(["true": 1]) == "true: 1\n");
 }
 
 // putYamlStringImpl - シングルクォートスタイル（`'`は2つ重ねてエスケープする）
