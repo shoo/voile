@@ -652,17 +652,17 @@ public:
 					: CborType(cast(PositiveInteger)cast(ulong)value);
 			else static if (isIntegral!T && isUnsigned!T && !is(T == enum))
 				_instance = cast(PositiveInteger)value;
-			else static if (is(T == bool))
+			else static if (is(Unqual!T == bool))
 				_instance = cast(Boolean)value;
-			else static if (is(T == float))
+			else static if (is(Unqual!T == float))
 				_instance = cast(SingleFloat)value;
-			else static if (is(T == double))
+			else static if (is(Unqual!T == double)) // realは、doubleへの変換で精度が落ちるため対応しない
 				_instance = cast(DoubleFloat)value;
 			else static if (isSomeString!T)
 				_instance = cast(String)value;
 			else static if (isBinary!T)
 				_instance = cast(Binary)value;
-			else static if (is(T == typeof(null)))
+			else static if (is(Unqual!T == typeof(null)))
 				_instance = Null.init;
 			else static if (isArray!T && !is(T == enum))
 			{
@@ -739,6 +739,8 @@ public:
 			{
 				static if (is(T == const(CborValue)))
 					return this;
+				else static if (is(T == enum) && (isFloatingPoint!T || isBoolean!T) && !is(Unqual!(OriginalType!T) == real))
+					return cast(T)get!(OriginalType!T)(defaultValue);
 				else static if (isIntegral!T)
 					return _instance.match!(
 						(in PositiveInteger v) @trusted => cast(T)v,
@@ -1384,6 +1386,8 @@ public:
 	 * - Integral type (int, uint, long, ulong, short, ushort, byte, ubyte)
 	 * - Floating point type (float, double)
 	 * - bool
+	 * - enum based on one of the integral types, floating point types, or bool listed above
+	 *   - The underlying value is written, not the member name
 	 * - string
 	 * - binary (immutable(ubyte)[])
 	 * - null
@@ -1531,6 +1535,12 @@ public:
 				}}
 			}
 			return CborValue(map, this);
+		}
+		else static if (is(T == enum) && (isIntegral!T || isFloatingPoint!T || isBoolean!T)
+		 && !is(Unqual!(OriginalType!T) == real))
+		{
+			// CborValueの内部の型も列挙型であり、CborValue側では区別できないため、ここで変換する
+			return CborValue(cast(OriginalType!T)value, this);
 		}
 		else static if(__traits(compiles, CborValue(value, this)))
 			return CborValue(value, this);
@@ -1835,6 +1845,8 @@ public:
 	 * - Integral type (int, uint, long, ulong, short, ushort, byte, ubyte)
 	 * - Floating point type (float, double)
 	 * - bool
+	 * - enum based on one of the integral types, floating point types, or bool listed above
+	 *   - An enum based on an integral type is also converted from a string that matches the member name
 	 * - string
 	 * - binary (immutable(ubyte)[])
 	 * - null
@@ -2750,6 +2762,98 @@ T deserializeFromCborBinary(T)(immutable(ubyte)[] src) @safe
 	auto dst = deserializeFromCbor!Data(serializeToCbor(Data(new int(5))));
 	assert(*dst.p == 5);
 	assert(deserializeFromCbor!Data(serializeToCbor(Data.init)).p is null);
+}
+
+// 真偽値・実数・列挙型は、constの有無や入れ子によらず値を出力し、読み込むと元に戻る
+@safe unittest
+{
+	enum Int { a, b }
+	enum Byte: byte { a, b = -5 }
+	enum Ulong: ulong { a, b = ulong.max }
+	enum Double: double { a = 1.5, b = 2.5 }
+	enum Bool: bool { a, b }
+	static struct Data(T) { T m; }
+	
+	void check(T)(T value, immutable(ubyte)[] expected)
+	{
+		auto src = Data!T(value);
+		// {"m": value}
+		static immutable ubyte[] header = [0xA1, 0x61, 'm'];
+		expected = header ~ expected;
+		assert(serializeToCborBinary(src) == expected);
+		foreach (strict; [false, true])
+		{
+			Builder builder;
+			builder.strict = strict;
+			auto cv = builder.serialize(src);
+			assert(builder.build(cv) == expected);
+			Data!T dst;
+			assert(builder.deserialize(cv, dst));
+			assert(dst == src);
+		}
+	}
+	check(true, [0xF5]);
+	check(false, [0xF4]);
+	check(1.5f, [0xFA, 0x3F, 0xC0, 0, 0]);
+	check(2.5, [0xFB, 0x40, 0x04, 0, 0, 0, 0, 0, 0]);
+	check(Int.b, [0x01]);
+	check(Byte.b, [0x24]);
+	check(Ulong.b, [0x1B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+	check(Double.b, [0xFB, 0x40, 0x04, 0, 0, 0, 0, 0, 0]);
+	check(Bool.b, [0xF5]);
+	// メンバーにない値
+	check(cast(Int)6, [0x06]);
+	// 入れ子
+	check([true, false], [0x82, 0xF5, 0xF4]);
+	check([Int.b, Int.a], [0x82, 0x01, 0x00]);
+	check([Bool.b], [0x81, 0xF5]);
+	check(["k": true], [0xA1, 0x61, 'k', 0xF5]);
+	check([Int.b: 2.5f], [0xA1, 0x01, 0xFA, 0x40, 0x20, 0, 0]);
+	check(SumType!(int, bool)(true), [0xF5]);
+	check(SumType!(Int, string)(Int.b), [0x01]);
+	check(tuple(true, 1.5f, Int.b), [0x83, 0xF5, 0xFA, 0x3F, 0xC0, 0, 0, 0x01]);
+	
+	// constのメンバーと、ポインタの参照先
+	static struct ConstData { const bool a = true; immutable float b = 1.5; const Int c = Int.b; bool* d; }
+	auto cdat = ConstData.init;
+	cdat.d = new bool(true);
+	assert(serializeToCborBinary(cdat) == [0xA4,
+		0x61, 'a', 0xF5,
+		0x61, 'b', 0xFA, 0x3F, 0xC0, 0, 0,
+		0x61, 'c', 0x01,
+		0x61, 'd', 0xF5]);
+	
+	// 値そのもの
+	Builder builder;
+	const flag = true;
+	assert(serializeToCbor(flag).type == CborType.boolean);
+	assert(builder.make(flag).type == CborType.boolean);
+	assert(serializeToCbor(null).type == CborType.nullValue);
+	
+	// realは、精度が落ちるため対応しない
+	static assert(!__traits(compiles, builder.make(cast(real)1)));
+	enum Real: real { a = 1.5 }
+	assert(serializeToCbor(cast(real)1).type == CborType.undefined);
+	assert(serializeToCbor(Real.a).type == CborType.undefined);
+	assert(builder.serialize(Real.a).type == CborType.undefined);
+}
+
+// 実数・真偽値を基にした列挙型は、メンバーの名前を値として扱わず、変換できなければ既定値にする
+@safe unittest
+{
+	import std.exception: assertThrown;
+	enum Double: double { a = 1.5, b = 2.5 }
+	enum Bool: bool { a = true, b = false }
+	Builder builder;
+	assert(builder.deserialize!Double(builder.make("b")) == Double.a);
+	assert(builder.deserialize!Double(builder.make([1])) == Double.a);
+	assert(builder.deserialize!Double(builder.make("2.5")) == Double.b);
+	assert(builder.deserialize!Bool(builder.make(0)) == Bool.b);
+	// 対応する変換がない値
+	assert(builder.deserialize!Bool(builder.make(2.5)) == Bool.a);
+	builder.strict = true;
+	assertThrown!Exception(builder.deserialize!Double(builder.make("2.5")));
+	assertThrown!Exception(builder.deserialize!Bool(builder.make(2.5)));
 }
 
 // 対応していない型は、既定では変更せず、strictでは例外を投げる
