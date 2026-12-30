@@ -1520,6 +1520,25 @@ public:
 		}
 	}
 	
+	// 先頭にある空白1文字のバイト数を返す。空白でない場合は0を返す。
+	// LFとCRは、行番号を進める必要があるため含めない
+	private static size_t whitespaceLength(in char[] src) @safe pure nothrow @nogc
+	{
+		import std.typecons: Yes;
+		import std.uni: isSpace;
+		import std.utf: decodeFront;
+		if (src.length == 0)
+			return 0;
+		// 大半を占めるASCIIは、デコードせずに判定する
+		if (src[0] < 0x80)
+			return src[0].among(' ', '\t', '\v', '\f') ? 1 : 0;
+		const(char)[] rest = src;
+		size_t len;
+		// 不正なUTF-8はU+FFFDになり、空白とは判定されない
+		const c = rest.decodeFront!(Yes.useReplacementDchar)(len);
+		return c.isSpace || c.among('\u2028', '\u2029', '\uFEFF') ? len : 0;
+	}
+	
 	// strictの場合に、JSON5で禁止されたエスケープを検査する。srcはバックスラッシュの次の文字から始まる
 	private void enforceEscape(in char[] src) const @safe
 	{
@@ -1935,12 +1954,13 @@ public:
 		// Check for trailing comment
 		while (index < src.length)
 		{
+			if (const wsLen = whitespaceLength(src[index .. $]))
+			{
+				index += wsLen;
+				continue;
+			}
 			switch (src[index])
 			{
-			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
-				// skip whitespace
-				index++;
-				break;
 			case '/':
 				// Check for trailing comment
 				if (index + 1 < src.length && src[index + 1] == '/')
@@ -2062,12 +2082,14 @@ public:
 		// コロンを探す
 		while (index < src.length && src[index] != ':')
 		{
+			if (const wsLen = whitespaceLength(src[index .. $]))
+			{
+				index += wsLen;
+				col   += wsLen;
+				continue;
+			}
 			switch (src[index])
 			{
-			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
-				index++;
-				col++;
-				break;
 			case '\n', '\r':
 				if (src[index] == '\r' && index + 1 < src.length && src[index + 1] == '\n')
 					index++;
@@ -2089,6 +2111,12 @@ public:
 		// 値解析
 		while (index < src.length)
 		{
+			if (const wsLen = whitespaceLength(src[index .. $]))
+			{
+				index += wsLen;
+				col   += wsLen;
+				continue;
+			}
 			// 値の先頭からparseを呼ぶ
 			switch (src[index])
 			{
@@ -2123,10 +2151,6 @@ public:
 				return index;
 			case '/':
 				commentCheck(dstValue);
-				break;
-			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
-				index++;
-				col++;
 				break;
 			case '\n', '\r':
 				if (src[index] == '\r' && index + 1 < src.length && src[index + 1] == '\n')
@@ -2202,6 +2226,12 @@ public:
 		
 		while (index < src.length)
 		{
+			if (const wsLen = whitespaceLength(src[index .. $]))
+			{
+				index += wsLen;
+				col   += wsLen;
+				continue;
+			}
 			switch (src[index])
 			{
 			case '}':
@@ -2212,11 +2242,6 @@ public:
 				dst._assignInst(JsonValue.JsonObject(obj, tailingComma, singleLineObject));
 				trailingCommentCheck(dst);
 				return index;
-			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
-				// skip whitespace
-				index++;
-				col++;
-				break;
 			case '\n', '\r':
 				// skip newline
 				index++;
@@ -2326,6 +2351,12 @@ public:
 		}
 		while (index < src.length)
 		{
+			if (const wsLen = whitespaceLength(src[index .. $]))
+			{
+				index += wsLen;
+				col   += wsLen;
+				continue;
+			}
 			switch (src[index])
 			{
 			case '{':
@@ -2382,10 +2413,6 @@ public:
 				{
 					enforce(false, format("Unexpected '/' at index %d (line = %d, column = %d)", offset + index, line, col));
 				}
-				break;
-			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
-				index++;
-				col++;
 				break;
 			case '\n', '\r':
 				index++;
@@ -2460,6 +2487,12 @@ public:
 		
 		while (index < src.length)
 		{
+			if (const wsLen = whitespaceLength(src[index .. $]))
+			{
+				index += wsLen;
+				col   += wsLen;
+				continue;
+			}
 			switch (src[index])
 			{
 			case ']':
@@ -2470,11 +2503,6 @@ public:
 				dst._assignInst(JsonValue.JsonArray(ary, tailingComma, singleLineObject));
 				trailingCommentCheck(dst);
 				return index;
-			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
-				// skip whitespace
-				index++;
-				col++;
-				break;
 			case '\n', '\r':
 				index++;
 				if (src[index - 1] == '\r' && index < src.length && src[index] == '\n')
@@ -2594,8 +2622,14 @@ public:
 		
 		while (index < src.length)
 		{
+			if (const wsLen = whitespaceLength(src[index .. $]))
+			{
+				index += wsLen;
+				col   += wsLen;
+				continue;
+			}
 			enforce(!strict || ret.type == JsonValue.Type.undefined
-				|| src[index].among(' ', '\t', '\v', '\f', '\n', '\r', '/'),
+				|| src[index].among('\n', '\r', '/'),
 				format("Unexpected token after value at index %d (line = %d, column = %d)", index, line, col));
 			switch (src[index])
 			{
@@ -2655,11 +2689,6 @@ public:
 				{
 					enforce(false, format("Unexpected '/' at index %d (line = %d, column = %d)", index, line, col));
 				}
-				continue;
-			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
-				index++;
-				col++;
-				// Skip whitespace
 				continue;
 			case '\n', '\r':
 				if (src[index] == '\r' && index + 1 < src.length && src[index + 1] == '\n')
@@ -6122,4 +6151,52 @@ version (unittest)
 	assert(v.type == Json5Type.nullfied);
 	builder.update(v, new int(3));
 	assert(v.get!int == 3);
+}
+
+// ASCII以外の空白は、位置とstrictの有無によらず、U+0020と同じように読み飛ばす
+@safe unittest
+{
+	import std.array: appender, replace;
+	import std.exception: assertThrown, collectExceptionMsg;
+	import std.algorithm: canFind;
+	
+	static string roundTrip(string src, bool strict) @safe
+	{
+		Json5Builder builder;
+		builder.strict = strict;
+		auto dst = appender!string;
+		builder.toPrettyString(dst, builder.parse(src));
+		return dst.data;
+	}
+	
+	immutable spaces = ["\t", "\v", "\f", "\u00A0", "\u1680",
+		"\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005", "\u2006", "\u2007", "\u2008", "\u2009", "\u200A",
+		"\u2028", "\u2029", "\u202F", "\u205F", "\u3000", "\uFEFF"];
+	// `_` を空白に置き換える
+	immutable sources = [
+		"_1_", "__'a'__", "_[_]_", "_{_}_", "_[_1_,_'a'_,_[_]_,_{_}_,_null_,_]_",
+		"_{_a_:_1_,_'b'_:_'x'_,_\"c\"_:_true_,_d_:_[_1_]_,_}_",
+		"_1_// c", "_1_/* c */_", "_/* c */_1", "_[_1_/* c */_]", "_[_1_,_// c\n_2_]", "_[_/* c */_1_]",
+		"_{_a_:_1_/* c */_}", "_{_a_/* c */_:_/* d */_1_}", "_{_a_:_1_,_// c\n_b_:_2_}", "_[_1_\n_,_2_\r\n_]_\n_"];
+	foreach (strict; [false, true])
+	{
+		assert(roundTrip("[1,\u30002]", strict) == roundTrip("[1,2]", strict));
+		foreach (src; sources)
+		{
+			immutable expected = roundTrip(src.replace("_", " "), strict);
+			foreach (ws; spaces)
+				assert(roundTrip(src.replace("_", ws), strict) == expected, src);
+		}
+		// 空白ではない文字と、不正なUTF-8
+		foreach (ws; ["\u0085", "\u180E", "\u200B", "\xA0", "\xE3\x80", "\xFF"])
+		{
+			assertThrown!Exception(roundTrip("[" ~ ws ~ "1]", strict));
+			assertThrown!Exception(roundTrip("{a:" ~ ws ~ "1}", strict));
+		}
+		// 文字列の中では、値の一部として残す
+		foreach (ws; spaces)
+			assert(deserializeForTest!string("'" ~ ws ~ "a" ~ ws ~ "'", strict) == ws ~ "a" ~ ws);
+		// 列はバイト数だけ進み、U+2028は行として数えない
+		assert(roundTrip("[1\u3000\u2028x", strict).collectExceptionMsg.canFind("(line = 1, column = 9)"));
+	}
 }
