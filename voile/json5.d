@@ -1520,6 +1520,25 @@ public:
 		}
 	}
 	
+	// 先頭にある空白1文字のバイト数を返す。空白でない場合は0を返す。
+	// LFとCRは、行番号を進める必要があるため含めない
+	private static size_t whitespaceLength(in char[] src) @safe pure nothrow @nogc
+	{
+		import std.typecons: Yes;
+		import std.uni: isSpace;
+		import std.utf: decodeFront;
+		if (src.length == 0)
+			return 0;
+		// 大半を占めるASCIIは、デコードせずに判定する
+		if (src[0] < 0x80)
+			return src[0].among(' ', '\t', '\v', '\f') ? 1 : 0;
+		const(char)[] rest = src;
+		size_t len;
+		// 不正なUTF-8はU+FFFDになり、空白とは判定されない
+		const c = rest.decodeFront!(Yes.useReplacementDchar)(len);
+		return c.isSpace || c.among('\u2028', '\u2029', '\uFEFF') ? len : 0;
+	}
+	
 	// strictの場合に、JSON5で禁止されたエスケープを検査する。srcはバックスラッシュの次の文字から始まる
 	private void enforceEscape(in char[] src) const @safe
 	{
@@ -1935,12 +1954,13 @@ public:
 		// Check for trailing comment
 		while (index < src.length)
 		{
+			if (const wsLen = whitespaceLength(src[index .. $]))
+			{
+				index += wsLen;
+				continue;
+			}
 			switch (src[index])
 			{
-			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
-				// skip whitespace
-				index++;
-				break;
 			case '/':
 				// Check for trailing comment
 				if (index + 1 < src.length && src[index + 1] == '/')
@@ -2062,12 +2082,14 @@ public:
 		// コロンを探す
 		while (index < src.length && src[index] != ':')
 		{
+			if (const wsLen = whitespaceLength(src[index .. $]))
+			{
+				index += wsLen;
+				col   += wsLen;
+				continue;
+			}
 			switch (src[index])
 			{
-			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
-				index++;
-				col++;
-				break;
 			case '\n', '\r':
 				if (src[index] == '\r' && index + 1 < src.length && src[index + 1] == '\n')
 					index++;
@@ -2089,6 +2111,12 @@ public:
 		// 値解析
 		while (index < src.length)
 		{
+			if (const wsLen = whitespaceLength(src[index .. $]))
+			{
+				index += wsLen;
+				col   += wsLen;
+				continue;
+			}
 			// 値の先頭からparseを呼ぶ
 			switch (src[index])
 			{
@@ -2123,10 +2151,6 @@ public:
 				return index;
 			case '/':
 				commentCheck(dstValue);
-				break;
-			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
-				index++;
-				col++;
 				break;
 			case '\n', '\r':
 				if (src[index] == '\r' && index + 1 < src.length && src[index + 1] == '\n')
@@ -2202,6 +2226,12 @@ public:
 		
 		while (index < src.length)
 		{
+			if (const wsLen = whitespaceLength(src[index .. $]))
+			{
+				index += wsLen;
+				col   += wsLen;
+				continue;
+			}
 			switch (src[index])
 			{
 			case '}':
@@ -2212,11 +2242,6 @@ public:
 				dst._assignInst(JsonValue.JsonObject(obj, tailingComma, singleLineObject));
 				trailingCommentCheck(dst);
 				return index;
-			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
-				// skip whitespace
-				index++;
-				col++;
-				break;
 			case '\n', '\r':
 				// skip newline
 				index++;
@@ -2326,6 +2351,12 @@ public:
 		}
 		while (index < src.length)
 		{
+			if (const wsLen = whitespaceLength(src[index .. $]))
+			{
+				index += wsLen;
+				col   += wsLen;
+				continue;
+			}
 			switch (src[index])
 			{
 			case '{':
@@ -2382,10 +2413,6 @@ public:
 				{
 					enforce(false, format("Unexpected '/' at index %d (line = %d, column = %d)", offset + index, line, col));
 				}
-				break;
-			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
-				index++;
-				col++;
 				break;
 			case '\n', '\r':
 				index++;
@@ -2460,6 +2487,12 @@ public:
 		
 		while (index < src.length)
 		{
+			if (const wsLen = whitespaceLength(src[index .. $]))
+			{
+				index += wsLen;
+				col   += wsLen;
+				continue;
+			}
 			switch (src[index])
 			{
 			case ']':
@@ -2470,11 +2503,6 @@ public:
 				dst._assignInst(JsonValue.JsonArray(ary, tailingComma, singleLineObject));
 				trailingCommentCheck(dst);
 				return index;
-			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
-				// skip whitespace
-				index++;
-				col++;
-				break;
 			case '\n', '\r':
 				index++;
 				if (src[index - 1] == '\r' && index < src.length && src[index] == '\n')
@@ -2594,8 +2622,14 @@ public:
 		
 		while (index < src.length)
 		{
+			if (const wsLen = whitespaceLength(src[index .. $]))
+			{
+				index += wsLen;
+				col   += wsLen;
+				continue;
+			}
 			enforce(!strict || ret.type == JsonValue.Type.undefined
-				|| src[index].among(' ', '\t', '\v', '\f', '\n', '\r', '/'),
+				|| src[index].among('\n', '\r', '/'),
 				format("Unexpected token after value at index %d (line = %d, column = %d)", index, line, col));
 			switch (src[index])
 			{
@@ -2655,11 +2689,6 @@ public:
 				{
 					enforce(false, format("Unexpected '/' at index %d (line = %d, column = %d)", index, line, col));
 				}
-				continue;
-			case ' ', '\t', '\v', '\f', '\u00A0', '\u2028', '\u2029', '\uFEFF':
-				index++;
-				col++;
-				// Skip whitespace
 				continue;
 			case '\n', '\r':
 				if (src[index] == '\r' && index + 1 < src.length && src[index + 1] == '\n')
@@ -2829,18 +2858,18 @@ public:
 		);
 	}
 	
-	private void _putPrettyStringJsonStringImpl(OutputRange)(ref OutputRange dst, ref const(JsonValue.JsonString) strVal,
+	private void _putPrettyStringJsonStringImpl(OutputRange)(ref OutputRange dst, in char[] value, bool singleQuoted,
 		JsonPrettyPrintOptions options) const
 	{
-		import std.ascii: isASCII;
+		import std.ascii: isASCII, isDigit;
 		import std.utf: byWchar, stride;
 		
-		char quote = strVal.singleQuoted ? '\'' : '"';
+		char quote = singleQuoted ? '\'' : '"';
 		put(dst, quote);
 		size_t index = 0;
-		while (index < strVal.value.length)
+		while (index < value.length)
 		{
-			char c = strVal.value[index];
+			char c = value[index];
 			bool escape = false;
 			// Escape control characters and quotes
 			switch (c)
@@ -2870,14 +2899,18 @@ public:
 			case '\r': put(dst, "\\r"); escape = true; break;
 			case '\t': put(dst, "\\t"); escape = true; break;
 			case '\v': put(dst, "\\v"); escape = true; break;
-			case '\0': put(dst, "\\0"); escape = true; break;
+			case '\0':
+				// JSON5では、8進数のエスケープと紛らわしいため、`\0` の直後に数字を置けない
+				put(dst, index + 1 < value.length && isDigit(value[index + 1]) ? "\\u0000" : "\\0");
+				escape = true;
+				break;
 			default:
 				if (options & JsonPrettyPrintOptions.escapeNonAscii && !isASCII(c))
 				{
 					// Convert to wchar and escape non-ASCII
 					import std.utf : byWchar;
-					auto cnt = stride(strVal.value, index);
-					put(dst, format("\\u%04X", (cast(string)strVal.value[index .. index + cnt]).byWchar.front));
+					auto cnt = stride(value, index);
+					put(dst, format("\\u%04X", value[index .. index + cnt].byWchar.front));
 					index += cnt - 1; // -1 because index++ at the end
 				}
 				break;
@@ -2887,6 +2920,38 @@ public:
 			index++;
 		}
 		put(dst, quote);
+	}
+	
+	// 引用符を付けずに出力できるキーかどうかを判定する。
+	// 数字で始まるキーは、寛容な解析で読んだ書式を保つために許容する
+	private static bool isUnquotableKey(in char[] key) @safe pure
+	{
+		import std.ascii: isASCII, isDigit;
+		import std.uni: isAlpha;
+		import std.utf: byDchar;
+		if (key.length == 0)
+			return false;
+		foreach (c; key.byDchar)
+		{
+			if (!c.isAlpha && c != '_' && c != '$' && !(c.isASCII && c.isDigit))
+				return false;
+		}
+		return true;
+	}
+	
+	private void _putPrettyStringJsonKeyImpl(OutputRange)(ref OutputRange dst, ref const(JsonValue.JsonKey) key) const
+	{
+		const keyStr = cast(const(char)[])key.value[];
+		if (key.quotedStyle == QuotedStyle.unquoted && isUnquotableKey(keyStr))
+		{
+			put(dst, keyStr);
+		}
+		else
+		{
+			// 文字列の値に対するオプションは、キーには適用しない
+			_putPrettyStringJsonStringImpl(dst, keyStr, key.quotedStyle == QuotedStyle.singleQuoted,
+				JsonPrettyPrintOptions.none);
+		}
 	}
 	
 	private void _putPrettyStringJsonUIntegerImpl(OutputRange)(ref OutputRange dst,
@@ -3070,17 +3135,7 @@ public:
 				put(dst, " ");
 				
 				// Output key
-				if (kv.key.quotedStyle == QuotedStyle.unquoted)
-				{
-					put(dst, cast(const(char)[])kv.key.value[]);
-				}
-				else
-				{
-					char quote = kv.key.quotedStyle == QuotedStyle.singleQuoted ? '\'' : '"';
-					put(dst, quote);
-					put(dst, cast(const(char)[])kv.key.value[]);
-					put(dst, quote);
-				}
+				_putPrettyStringJsonKeyImpl(dst, kv.key);
 				// Value
 				put(dst, ": ");
 				_putPrettyStringImpl(dst, kv.value, indent, newline, indentLevel, options);
@@ -3103,17 +3158,7 @@ public:
 				put(dst, indent.repeat(indentLevel + 1));
 				
 				// Output key
-				if (kv.key.quotedStyle == QuotedStyle.unquoted)
-				{
-					put(dst, cast(const(char)[])kv.key.value[]);
-				}
-				else
-				{
-					char quote = kv.key.quotedStyle == QuotedStyle.singleQuoted ? '\'' : '"';
-					put(dst, quote);
-					put(dst, cast(const(char)[])kv.key.value[]);
-					put(dst, quote);
-				}
+				_putPrettyStringJsonKeyImpl(dst, kv.key);
 				// Value
 				put(dst, ": ");
 				_putPrettyStringImpl(dst, kv.value, indent, newline, indentLevel + 1, options);
@@ -3178,7 +3223,8 @@ public:
 			// ignore
 			break;
 		case JsonType.string:
-			_putPrettyStringJsonStringImpl(dst, value.asString, options);
+			_putPrettyStringJsonStringImpl(dst, cast(const(char)[])value.asString.value[],
+				value.asString.singleQuoted, options);
 			break;
 		case JsonType.integer:
 			_putPrettyStringJsonIntegerImpl(dst, value.asInteger);
@@ -4934,7 +4980,7 @@ T deserializeFromJsonString(T)(in char[] src) @safe
 	check("\"a\nb\"", `"a\nb"`);
 	check("'a\rb'", `'a\nb'`);
 	check(`"\1"`, `"1"`);
-	check(`"\01"`, `"\01"`);
+	check(`"\01"`, `"\u00001"`);
 	check(`'\x4'`, `'x4'`);
 	check(`"\xZZ"`, `"xZZ"`);
 	
@@ -6122,4 +6168,99 @@ version (unittest)
 	assert(v.type == Json5Type.nullfied);
 	builder.update(v, new int(3));
 	assert(v.get!int == 3);
+}
+
+// ASCII以外の空白は、位置とstrictの有無によらず、U+0020と同じように読み飛ばす
+@safe unittest
+{
+	import std.array: appender, replace;
+	import std.exception: assertThrown, collectExceptionMsg;
+	import std.algorithm: canFind;
+	
+	static string roundTrip(string src, bool strict) @safe
+	{
+		Json5Builder builder;
+		builder.strict = strict;
+		auto dst = appender!string;
+		builder.toPrettyString(dst, builder.parse(src));
+		return dst.data;
+	}
+	
+	immutable spaces = ["\t", "\v", "\f", "\u00A0", "\u1680",
+		"\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005", "\u2006", "\u2007", "\u2008", "\u2009", "\u200A",
+		"\u2028", "\u2029", "\u202F", "\u205F", "\u3000", "\uFEFF"];
+	// `_` を空白に置き換える
+	immutable sources = [
+		"_1_", "__'a'__", "_[_]_", "_{_}_", "_[_1_,_'a'_,_[_]_,_{_}_,_null_,_]_",
+		"_{_a_:_1_,_'b'_:_'x'_,_\"c\"_:_true_,_d_:_[_1_]_,_}_",
+		"_1_// c", "_1_/* c */_", "_/* c */_1", "_[_1_/* c */_]", "_[_1_,_// c\n_2_]", "_[_/* c */_1_]",
+		"_{_a_:_1_/* c */_}", "_{_a_/* c */_:_/* d */_1_}", "_{_a_:_1_,_// c\n_b_:_2_}", "_[_1_\n_,_2_\r\n_]_\n_"];
+	foreach (strict; [false, true])
+	{
+		assert(roundTrip("[1,\u30002]", strict) == roundTrip("[1,2]", strict));
+		foreach (src; sources)
+		{
+			immutable expected = roundTrip(src.replace("_", " "), strict);
+			foreach (ws; spaces)
+				assert(roundTrip(src.replace("_", ws), strict) == expected, src);
+		}
+		// 空白ではない文字と、不正なUTF-8
+		foreach (ws; ["\u0085", "\u180E", "\u200B", "\xA0", "\xE3\x80", "\xFF"])
+		{
+			assertThrown!Exception(roundTrip("[" ~ ws ~ "1]", strict));
+			assertThrown!Exception(roundTrip("{a:" ~ ws ~ "1}", strict));
+		}
+		// 文字列の中では、値の一部として残す
+		foreach (ws; spaces)
+			assert(deserializeForTest!string("'" ~ ws ~ "a" ~ ws ~ "'", strict) == ws ~ "a" ~ ws);
+		// 列はバイト数だけ進み、U+2028は行として数えない
+		assert(roundTrip("[1\u3000\u2028x", strict).collectExceptionMsg.canFind("(line = 1, column = 9)"));
+	}
+}
+
+// キーは、引用符の種類や書式によらず、読み直すと元に戻る形で出力する
+@safe unittest
+{
+	import std.array: appender;
+	
+	static string toText(Json5Value v, Json5Options options = Json5Options.none) @safe
+	{
+		Json5Builder builder;
+		auto dst = appender!string;
+		builder.toPrettyString(dst, v, "", "", options);
+		return dst.data;
+	}
+	
+	immutable keys = ["", "a", "a b", "a-b", "1a", "a\"b", "a'b", "a\\b", "a\\nb", "a\nb", "a\r\nb", "\b\f\t\v",
+		"\0", "\0a", "\x001", "a\": 0, \"c", "a: 0, c", "\u3042", "a\u3000b", "\u2028", "\uFEFF"];
+	foreach (string key; keys)
+	foreach (style; [QuotedStyle.doubleQuoted, QuotedStyle.singleQuoted, QuotedStyle.unquoted])
+	foreach (singleLine; [false, true])
+	{
+		auto v = serializeToJson([key: 1]);
+		v.asObject.singleLine = singleLine;
+		foreach (ref kv; v.asObject.value.byKeyValue)
+			kv.key.quotedStyle = style;
+		immutable text = toText(v);
+		// 引用符のないキーは、ASCII以外の文字の読み込みに対応していない
+		if (style == QuotedStyle.unquoted && key == "\u3042")
+		{
+			assert(text.canFind("\u3042: 1"), text);
+			continue;
+		}
+		assert(deserializeForTest!(int[string])(text, false) == [key: 1], text);
+		// 数字で始まる引用符のないキーは、strictでは読めない
+		if (style != QuotedStyle.unquoted || key != "1a")
+			assert(deserializeForTest!(int[string])(text, true) == [key: 1], text);
+	}
+	
+	// 変更の必要がないキーは、指定された書式のまま出力する
+	Json5Builder builder;
+	immutable src = `{a: 1,"b": 2,'c"d': 3,$_1: 4}`;
+	assert(toText(builder.parse("{a: 1, \"b\": 2, 'c\"d': 3, $_1: 4\n}")) == src);
+	// 文字列の値に対するオプションは、キーには適用しない
+	assert(toText(builder.parse("{'\u3042/': 1\n}"), Json5Options.escapeNonAscii | Json5Options.escapeSlash)
+		== "{'\u3042/': 1}");
+	// NULの直後に数字が続く文字列の値も、strictで読み直せる
+	assert(deserializeForTest!string(serializeToJsonString("\x001"), true) == "\x001");
 }

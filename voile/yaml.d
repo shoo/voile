@@ -2013,6 +2013,29 @@ private:
 	}
 	
 	/***************************************************************************
+	 * クォートの外の文字列に、BOM（`\uFEFF`）が含まれないことを検査する
+	 * 
+	 * YAML仕様では、ストリーム先頭以外のBOMはクォート文字列の中でのみ許される。
+	 * Params:
+	 *      text  = 検査対象の文字列
+	 *      index = エラーメッセージ用の、`text`の先頭のバイトインデックス
+	 *      line  = エラーメッセージ用の行番号
+	 *      col   = エラーメッセージ用の、`text`の先頭の列番号
+	 * Throws:
+	 *      BOMが含まれる場合 `YamlParseException`
+	 */
+	void enforceNoBOMImpl(in char[] text, size_t index, size_t line, size_t col) const @safe
+	{
+		immutable pos = text.indexOf("\uFEFF");
+		if (pos >= 0)
+		{
+			throw new YamlParseException(
+				"BOM (U+FEFF) is only allowed at the start of the stream or inside quoted strings",
+				index + pos, line, col + pos);
+		}
+	}
+	
+	/***************************************************************************
 	 * 改行シーケンス（`\n` / `\r\n` / `\r`）を1つ消費し、line/colを更新する
 	 * 
 	 * `\n`・`\r\n`・`\r` はいずれも1回の改行として正規化して扱う
@@ -2261,6 +2284,8 @@ private:
 			}
 			if (isPlainScalarTerminator(rest, inFlowContext))
 				break;
+			if (skipBOMImpl(rest) > 0)
+				enforceNoBOMImpl(rest, i, line, col);
 			content ~= rest[0];
 			i++;
 			col++;
@@ -2689,11 +2714,8 @@ private:
 		}
 		if (i < src.length && src[i] == '#')
 		{
-			while (i < src.length && src[i] != '\n' && src[i] != '\r')
-			{
-				i++;
-				col++;
-			}
+			String unused;
+			i += parseCommentTextImpl(unused, src[i .. $], line, col);
 		}
 		if (i < src.length && (src[i] == '\n' || src[i] == '\r'))
 		{
@@ -2752,6 +2774,7 @@ private:
 			{
 				lineLen++;
 			}
+			enforceNoBOMImpl(contentPart[0 .. lineLen], i + skip, line, lineStartCol + skip);
 			lines ~= contentPart[0 .. lineLen].idup;
 			i += skip + lineLen;
 			col = lineStartCol + skip + lineLen;
@@ -3186,7 +3209,7 @@ private:
 			if (src[i] == '#')
 			{
 				String text;
-				immutable commentLen = parseCommentTextImpl(text, src[i .. $], col);
+				immutable commentLen = parseCommentTextImpl(text, src[i .. $], line, col);
 				_pendingComments ~= PendingComment(text, 0);
 				i += commentLen;
 				continue;
@@ -3236,7 +3259,7 @@ private:
 		{
 			col++;
 			String anchorName;
-			immutable nameLen = parseAnchorNameImpl(anchorName, src[1 .. $], col);
+			immutable nameLen = parseAnchorNameImpl(anchorName, src[1 .. $], line, col);
 			if (nameLen == 0)
 				throw new YamlParseException("Anchor name must not be empty", 1, line, col);
 			size_t afterName = 1 + nameLen;
@@ -3250,7 +3273,7 @@ private:
 		{
 			col++;
 			String aliasName;
-			immutable nameLen = parseAnchorNameImpl(aliasName, src[1 .. $], col);
+			immutable nameLen = parseAnchorNameImpl(aliasName, src[1 .. $], line, col);
 			if (nameLen == 0)
 				throw new YamlParseException("Alias name must not be empty", 1, line, col);
 			dst = resolveAliasImpl(aliasName, 1, line, col);
@@ -3681,7 +3704,7 @@ private:
 			if (isCommentOnly)
 			{
 				String text;
-				immutable commentLen = parseCommentTextImpl(text, src[i .. $], col);
+				immutable commentLen = parseCommentTextImpl(text, src[i .. $], line, col);
 				_pendingComments ~= PendingComment(text, indentLen);
 				i += commentLen;
 			}
@@ -3745,11 +3768,8 @@ private:
 		}
 		else if (src[i] == '#')
 		{
-			while (i < src.length && src[i] != '\n' && src[i] != '\r')
-			{
-				i++;
-				col++;
-			}
+			String unused;
+			i += parseCommentTextImpl(unused, src[i .. $], line, col);
 			restOfLineEmpty = true;
 		}
 		
@@ -4066,7 +4086,7 @@ private:
 		{
 			col++;
 			String anchorName;
-			immutable nameLen = parseAnchorNameImpl(anchorName, rest[1 .. $], col);
+			immutable nameLen = parseAnchorNameImpl(anchorName, rest[1 .. $], line, col);
 			if (nameLen == 0)
 			{
 				throw new YamlParseException(
@@ -4082,7 +4102,7 @@ private:
 		{
 			col++;
 			String aliasName;
-			immutable nameLen = parseAnchorNameImpl(aliasName, rest[1 .. $], col);
+			immutable nameLen = parseAnchorNameImpl(aliasName, rest[1 .. $], line, col);
 			if (nameLen == 0)
 			{
 				throw new YamlParseException(
@@ -4177,18 +4197,22 @@ private:
 	 * 再現できるよう、`#`直後の空白の有無・個数をそのまま保持する）。
 	 * YAMLのコメントは単一行に限られるため改行はまたがない。
 	 * Params:
-	 *      dst = 読み取ったコメント本文（`#`を除く）の格納先
-	 *      src = 現在位置からの文字列（`src[0]`が`#`であること）
-	 *      col = 列番号（消費した文字数だけ更新される）
+	 *      dst  = 読み取ったコメント本文（`#`を除く）の格納先
+	 *      src  = 現在位置からの文字列（`src[0]`が`#`であること）
+	 *      line = 行番号（エラー報告にのみ使用）
+	 *      col  = 列番号（消費した文字数だけ更新される）
 	 * Returns:
 	 *      消費した文字数（`#`を含む）
+	 * Throws:
+	 *      コメントにBOMが含まれる場合 `YamlParseException`
 	 */
-	size_t parseCommentTextImpl(ref String dst, in char[] src, ref size_t col) @safe
+	size_t parseCommentTextImpl(ref String dst, in char[] src, size_t line, ref size_t col) @safe
 	{
 		assert(src.length > 0 && src[0] == '#', "Expected '#' comment indicator");
 		size_t i = 1;
 		while (i < src.length && src[i] != '\n' && src[i] != '\r')
 			i++;
+		enforceNoBOMImpl(src[0 .. i], 0, line, col);
 		dst = allocStr();
 		dst ~= src[1 .. i];
 		col += i;
@@ -4295,7 +4319,7 @@ private:
 		if (j < src.length && src[j] == '#')
 		{
 			String text;
-			immutable commentLen = parseCommentTextImpl(text, src[j .. $], col);
+			immutable commentLen = parseCommentTextImpl(text, src[j .. $], line, col);
 			dst.addTrailingComment(text[]);
 			j += commentLen;
 			return j;
@@ -4322,17 +4346,21 @@ private:
 	/***************************************************************************
 	 * `&`または`*`の直後からアンカー・エイリアス名を読み取る
 	 * Params:
-	 *      dst = 読み取った名前の格納先
-	 *      src = `&`/`*`indicatorの直後の位置からの文字列
-	 *      col = 列番号（消費した文字数だけ更新される）
+	 *      dst  = 読み取った名前の格納先
+	 *      src  = `&`/`*`indicatorの直後の位置からの文字列
+	 *      line = 行番号（エラー報告にのみ使用）
+	 *      col  = 列番号（消費した文字数だけ更新される）
 	 * Returns:
 	 *      消費した文字数（名前が空の場合は0）
+	 * Throws:
+	 *      名前にBOMが含まれる場合 `YamlParseException`
 	 */
-	size_t parseAnchorNameImpl(ref String dst, in char[] src, ref size_t col) @safe
+	size_t parseAnchorNameImpl(ref String dst, in char[] src, size_t line, ref size_t col) @safe
 	{
 		size_t i;
 		while (i < src.length && !isAnchorNameTerminatorImpl(src[i]))
 			i++;
+		enforceNoBOMImpl(src[0 .. i], 0, line, col);
 		dst = allocStr();
 		dst ~= src[0 .. i];
 		col += i;
@@ -4360,8 +4388,8 @@ private:
 	 * Returns:
 	 *      消費した文字数
 	 * Throws:
-	 *      verbatim形式（`!<...>`）で閉じの`>`が同一行に見つからない場合
-	 *      `YamlParseException`
+	 *      verbatim形式（`!<...>`）で閉じの`>`が同一行に見つからない場合、
+	 *      またはタグにBOMが含まれる場合 `YamlParseException`
 	 */
 	size_t parseTagImpl(ref String dst, in char[] src, ref size_t line, ref size_t col) @safe
 	{
@@ -4378,6 +4406,7 @@ private:
 					"Unterminated verbatim tag (missing '>')", i, line, col);
 			}
 			i++;
+			enforceNoBOMImpl(src[0 .. i], 0, line, col);
 			dst = allocStr();
 			dst ~= src[0 .. i];
 			col += i;
@@ -4387,6 +4416,7 @@ private:
 		size_t i = 1;
 		while (i < src.length && !isAnchorNameTerminatorImpl(src[i]))
 			i++;
+		enforceNoBOMImpl(src[0 .. i], 0, line, col);
 		dst = allocStr();
 		dst ~= src[0 .. i];
 		col += i;
@@ -4501,12 +4531,25 @@ private:
 	}
 	
 	/***************************************************************************
+	 * 文字列をブロックスカラー（literal/folded）として出力するかどうかを判定する
+	 * 
+	 * ブロックスカラーにはBOMを含められないため、BOMを含む場合はダブルクォートで出力する。
+	 * ブロックスカラーは自身で末尾の改行を出力するので、呼び出し側の改行の要否も
+	 * この判定に合わせること。
+	 */
+	bool isBlockScalarOutputImpl(ref const(YamlValue.YamlString) strVal) const @safe
+	{
+		return (strVal.style == ScalarStyle.literal || strVal.style == ScalarStyle.folded)
+			&& !strVal.value[].canFind("\uFEFF");
+	}
+	
+	/***************************************************************************
 	 * 与えられた文字列が、プレーンスカラーとして安全に出力できるかどうかを判定する
 	 * 
 	 * `raw`が未設定の場合（`make()`等による新規構築値を想定）の簡易フォールバック用の
 	 * 安全確認であり、YAML仕様上の完全なプレーンスカラー安全性判定ではない
 	 * （厳密な安全性判定は値構築・シリアライズ側の責務とする）。
-	 * 改行を含む・インジケータ文字で始まる・`": "`や行末`" #"`を含む・
+	 * 改行やBOMを含む・インジケータ文字で始まる・`": "`や行末`" #"`を含む・
 	 * 空文字列である、のいずれかに該当する場合は安全でないと判定する。
 	 * Params:
 	 *      s = 判定対象の文字列
@@ -4517,7 +4560,7 @@ private:
 	{
 		if (s.length == 0)
 			return false;
-		if (s.canFind('\n'))
+		if (s.canFind('\n') || s.canFind("\uFEFF"))
 			return false;
 		if (s[0].among('-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*',
 				'!', '|', '>', '\'', '"', '%', '@', '`', ' '))
@@ -4532,7 +4575,8 @@ private:
 	/***************************************************************************
 	 * ダブルクォート文字列の内容部分をエスケープして出力する
 	 * 
-	 * 制御文字・`"`・`\`のみをエスケープする最小限の実装。パース側が
+	 * 制御文字・`"`・`\`・BOMのみをエスケープする最小限の実装。BOMは、先頭にあると
+	 * 読み飛ばされ、目視でも区別できないため、YAML仕様の推奨に従いエスケープする。パース側が
 	 * 受理する全エスケープ種別（`\N`/`\_`/`\L`/`\P`等）を出力側でも網羅する
 	 * 必要はない（raw優先方針により、quoted文字列は本来rawが
 	 * 保持されていればそちらが優先される。ただしquoted文字列の
@@ -4565,6 +4609,7 @@ private:
 			case '\v': put(dst, `\v`); break;
 			case '\f': put(dst, `\f`); break;
 			case '\r': put(dst, `\r`); break;
+			case '\uFEFF': put(dst, `\uFEFF`); break;
 			default:
 				if (escapeNonAscii && c > 0x7F)
 				{
@@ -4646,7 +4691,7 @@ private:
 	 * 文字列スカラーを出力する（rawテキスト優先方式。raw文字列が空でなければそれを優先してそのまま出力する）
 	 * 
 	 * `raw`が非空であれば無条件でそのまま出力する。空の場合は`style`に応じて
-	 * 再構成する。プレーンスタイル・シングルクォートスタイルで改行を含む等
+	 * 再構成する。プレーンスタイル・シングルクォートスタイルで改行やBOMを含む等
 	 * 安全に出力できない内容の場合は、値を破壊しないようダブルクォートへ
 	 * 自動的にフォールバックする。`escapeNonAscii`は`raw`が空でダブル
 	 * クォートとして出力する場合にのみ影響する（`raw`優先時・plain/
@@ -4682,7 +4727,7 @@ private:
 			}
 			break;
 		case ScalarStyle.singleQuoted:
-			if (strVal.value[].canFind('\n'))
+			if (strVal.value[].canFind('\n') || strVal.value[].canFind("\uFEFF"))
 			{
 				put(dst, '"');
 				putYamlDoubleQuotedContentImpl(dst, strVal.value[], escapeNonAscii);
@@ -4708,7 +4753,16 @@ private:
 			break;
 		case ScalarStyle.literal:
 		case ScalarStyle.folded:
-			putYamlBlockScalarImpl(dst, strVal, indent, newline, indentLevel);
+			if (isBlockScalarOutputImpl(strVal))
+			{
+				putYamlBlockScalarImpl(dst, strVal, indent, newline, indentLevel);
+			}
+			else
+			{
+				put(dst, '"');
+				putYamlDoubleQuotedContentImpl(dst, strVal.value[], escapeNonAscii);
+				put(dst, '"');
+			}
 			break;
 		}
 	}
@@ -5021,7 +5075,7 @@ private:
 			}
 			break;
 		case ScalarStyle.singleQuoted:
-			if (key.value[].canFind('\n'))
+			if (key.value[].canFind('\n') || key.value[].canFind("\uFEFF"))
 			{
 				put(dst, '"');
 				putYamlDoubleQuotedContentImpl(dst, key.value[], escapeNonAscii);
@@ -5385,8 +5439,7 @@ private:
 			// 既に末尾の改行(ヘッダ行の改行、および内容行それぞれの改行)を
 			// 出力済みのため、ここで追加の改行を出すと空行が二重に生じてしまう。
 			immutable isBlockScalarValue = value.type == YamlType.string
-				&& (value.asString.style == ScalarStyle.literal
-					|| value.asString.style == ScalarStyle.folded);
+				&& isBlockScalarOutputImpl(value.asString);
 			if (!isBlockScalarValue)
 				put(dst, newline);
 		}
@@ -5533,7 +5586,8 @@ public:
 	 * `YamlParseException`を送出する:
 	 * - 複数ドキュメント区切り（行頭`---`/`...`）またはディレクティブ
 	 *   （`%`で始まる行）が入力中のどこかに出現した場合
-	 * - ストリーム先頭以外の位置にBOM（`\uFEFF`）が出現した場合
+	 * - ストリーム先頭とクォート文字列の中を除く位置に、BOM（`\uFEFF`）が
+	 *   出現した場合
 	 * - ルートノードのパース後に、空行・コメント以外の内容が残っている場合
 	 * 
 	 * `anchorTable`・保留コメントキューは呼び出しのたびにクリアするため、
@@ -5554,14 +5608,6 @@ public:
 		size_t line = 1;
 		size_t col = 1;
 		size_t index = skipBOMImpl(src);
-		
-		immutable bomPos = src[index .. $].indexOf("\uFEFF");
-		if (bomPos >= 0)
-		{
-			throw new YamlParseException(
-				"BOM (U+FEFF) is only allowed at the start of the stream",
-				index + bomPos, line, col);
-		}
 		
 		checkNoDocumentMarkerImpl(src[index .. $], index, line, col);
 		
@@ -8355,7 +8401,7 @@ T deserializeFromYamlString(T)(in char[] src) @safe
 	YamlBuilder builder;
 	size_t col = 1;
 	YamlBuilder.YamlValue.String text;
-	auto consumed = builder.parseCommentTextImpl(text, "# hello world\nnext", col);
+	auto consumed = builder.parseCommentTextImpl(text, "# hello world\nnext", 1, col);
 	assert(consumed == 13);
 	assert(cast(string)text == " hello world");
 	assert(col == 14);
@@ -8367,7 +8413,7 @@ T deserializeFromYamlString(T)(in char[] src) @safe
 	YamlBuilder builder;
 	size_t col = 1;
 	YamlBuilder.YamlValue.String text;
-	auto consumed = builder.parseCommentTextImpl(text, "#\nnext", col);
+	auto consumed = builder.parseCommentTextImpl(text, "#\nnext", 1, col);
 	assert(consumed == 1);
 	assert(cast(string)text == "");
 }
@@ -8620,7 +8666,7 @@ T deserializeFromYamlString(T)(in char[] src) @safe
 	YamlBuilder builder;
 	size_t col = 1;
 	YamlBuilder.YamlValue.String name;
-	auto consumed = builder.parseAnchorNameImpl(name, "anchor rest", col);
+	auto consumed = builder.parseAnchorNameImpl(name, "anchor rest", 1, col);
 	assert(consumed == 6);
 	assert(cast(string)name == "anchor");
 	assert(col == 7);
@@ -8632,7 +8678,7 @@ T deserializeFromYamlString(T)(in char[] src) @safe
 	YamlBuilder builder;
 	size_t col = 1;
 	YamlBuilder.YamlValue.String name;
-	auto consumed = builder.parseAnchorNameImpl(name, "x,rest", col);
+	auto consumed = builder.parseAnchorNameImpl(name, "x,rest", 1, col);
 	assert(consumed == 1);
 	assert(cast(string)name == "x");
 }
@@ -8953,12 +8999,71 @@ T deserializeFromYamlString(T)(in char[] src) @safe
 	assert(result.getValue!int("b") == 2);
 }
 
-// parse() - ストリーム先頭以外のBOMはエラーになる
+// parse() - ストリーム先頭とクォート文字列の中を除き、BOMはエラーになる
 @safe unittest
 {
-	import std.exception : assertThrown;
+	import std.exception : assertThrown, collectExceptionMsg;
 	YamlBuilder builder;
 	assertThrown!YamlParseException(builder.parse("a: 1\nb: \uFEFF2"));
+	assert(collectExceptionMsg!YamlParseException(builder.parse("a: 1\nb: x\uFEFF2")).canFind("(line=2, column=5)"));
+	
+	// 構文要素をひと通り含む文書の、すべての位置にBOMを挿入する
+	immutable src = "# c1\na: &x v w # c2\n'b': 'q r'\n\"c\": \"s t\"\nd: !t |- # c3\n  l1\n  l2\n"
+		~ "e: >\n  f1\nf: [ 1, 'g', \"h\", { i: 'j', \"k\": *x } ] # c4\ng: # c5\n  - !<u> 1\n  - &y\n    m: 2\nh: *x\n";
+	builder.parse(src);
+	char quote = 0;
+	foreach (i, c; src)
+	{
+		immutable text = src[0 .. i] ~ "\uFEFF" ~ src[i .. $];
+		if (i == 0 || quote != 0)
+			builder.parse(text);
+		else
+			assertThrown!YamlParseException(builder.parse(text), text);
+		if (quote != 0 && c == quote)
+			quote = 0;
+		else if (quote == 0 && (c == '\'' || c == '"'))
+			quote = c;
+		else
+		{
+			// 何もしない
+		}
+	}
+	assertThrown!YamlParseException(builder.parse(src ~ "\uFEFF"));
+	
+	// クォート文字列の中では、値やキーの一部として残る
+	assert(builder.parse("'\uFEFFa\uFEFF'").get!string == "\uFEFFa\uFEFF");
+	assert(builder.parse("\"\uFEFFa\\uFEFF\"").get!string == "\uFEFFa\uFEFF");
+	assert(builder.parse("\uFEFF\"\uFEFFa\": 1").getValue!int("\uFEFFa") == 1);
+}
+
+// BOMを含む文字列は、書式によらず、読み直すと元に戻る形で出力する
+@safe unittest
+{
+	foreach (str; ["\uFEFF", "\uFEFFa", "a\uFEFF", "\uFEFF1", "a\uFEFF # b", "a\n\uFEFFb\n"])
+	{
+		foreach (style; [ScalarStyle.plain, ScalarStyle.singleQuoted, ScalarStyle.doubleQuoted,
+			ScalarStyle.literal, ScalarStyle.folded])
+		{
+			YamlBuilder builder;
+			auto v = serializeToYaml(["k1": [str, str], "k2": ["z"]]);
+			foreach (ref e; v.asMapping["k1"].asSequence.value[])
+				e.asString.style = style;
+			auto app = appender!string;
+			builder.toPrettyString(app, v);
+			assert(!app.data.canFind("\uFEFF"), app.data);
+			assert(deserializeFromYamlString!(string[][string])(app.data) == ["k1": [str, str], "k2": ["z"]], app.data);
+		}
+		foreach (style; [ScalarStyle.plain, ScalarStyle.singleQuoted, ScalarStyle.doubleQuoted])
+		{
+			YamlBuilder builder;
+			auto app = appender!string;
+			auto key = YamlValue.YamlKey(builder.allocStr(str));
+			key.style = style;
+			builder.putYamlKeyImpl(app, key);
+			assert(!app.data.canFind("\uFEFF"), app.data);
+			assert(builder.parse(app.data ~ ": 1").getValue!int(str) == 1, app.data);
+		}
+	}
 }
 
 // parse() - 複数ドキュメント構文（行頭`---`/`...`）は明示的にエラーになる
