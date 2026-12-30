@@ -2,8 +2,8 @@
 SHOO's scrap library for D language.
 
 <!-- [![GitHub tag](https://img.shields.io/github/tag/shoo/voile.svg?maxAge=86400)](#) -->
-[![master](https://github.com/shoo/voile/actions/workflows/master.yml/badge.svg)](https://github.com/shoo/voile/actions/workflows/master.yml)
-[![codecov](https://codecov.io/gh/shoo/voile/branch/master/graph/badge.svg)](https://codecov.io/gh/shoo/voile)
+[![main](https://github.com/shoo/voile/actions/workflows/main.yml/badge.svg)](https://github.com/shoo/voile/actions/workflows/main.yml)
+[![codecov](https://codecov.io/gh/shoo/voile/branch/main/graph/badge.svg)](https://codecov.io/gh/shoo/voile)
 
 # Instlation and Build
 
