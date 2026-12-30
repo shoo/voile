@@ -47,7 +47,7 @@ jobs:
   #  steps:
   #    - uses: actions/checkout@v4
   #      with:
-  #        ref: master
+  #        ref: main
   #    - name: Install D compiler
   #      uses: dlang-community/setup-dlang@v2
   #      with:
@@ -86,7 +86,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: master
+          ref: main
       - name: Install D compiler
         uses: dlang-community/setup-dlang@v2
         with:
@@ -102,7 +102,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: master
+          ref: main
       - name: Install D compiler
         uses: dlang-community/setup-dlang@v2
         with:
@@ -128,7 +128,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: master
+          ref: main
       - name: Install D compiler
         uses: dlang-community/setup-dlang@v2
         with:
@@ -152,7 +152,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: master
+          ref: main
       - name: Install D compiler
         uses: dlang-community/setup-dlang@v2
         with:
@@ -176,7 +176,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: master
+          ref: main
       - name: Install D compiler
         uses: dlang-community/setup-dlang@v2
         with:
@@ -201,7 +201,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: master
+          ref: main
       - name: Install D compiler
         uses: dlang-community/setup-dlang@v2
         with:
@@ -233,7 +233,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: master
+          ref: main
       - name: Install D compiler
         uses: dlang-community/setup-dlang@v2
         with:
@@ -258,7 +258,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: master
+          ref: main
       - name: Install D compiler
         uses: dlang-community/setup-dlang@v2
         with:
@@ -282,7 +282,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: master
+          ref: main
       - name: Install D compiler
         uses: dlang-community/setup-dlang@v2
         with:
@@ -322,7 +322,7 @@ jobs:
   #  steps:
   #    - uses: actions/checkout@v4
   #      with:
-  #        ref: master
+  #        ref: main
   #    - name: Install D compiler
   #      uses: dlang-community/setup-dlang@v2
   #      with:
@@ -347,7 +347,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: master
+          ref: main
       - name: Install D compiler
         uses: dlang-community/setup-dlang@v2
         with:

@@ -15,9 +15,9 @@ PROJECT_SRC_ROOT ={{# rdmd }}
 			}
 			return false;
 		}
-		if (writeReplacedIfMatch(url, "https://github.com/(.+)/(.+)\\.git", "https://github.com/$1/$2/tree/master/"))
+		if (writeReplacedIfMatch(url, "https://github.com/(.+)/(.+)\\.git", "https://github.com/$1/$2/tree/main/"))
 			return;
-		if (writeReplacedIfMatch(url, "git@github.com:(.+)/(.+)\\.git", "https://github.com/$1/$2/tree/master/"))
+		if (writeReplacedIfMatch(url, "git@github.com:(.+)/(.+)\\.git", "https://github.com/$1/$2/tree/main/"))
 			return;
 	}
 	writeln("SRC");
