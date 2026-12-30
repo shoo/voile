@@ -10,11 +10,13 @@ $(T html,
         $(SCRIPTLOAD https://ajax.googleapis.com/ajax/libs/jquery/1.7.2/jquery.min.js)
         $(SCRIPTLOAD js/sidebar.js)
         $(SCRIPTLOAD js/listanchors.js)
+        $(SCRIPTLOAD js/navbar.js)
         $(T title, $(TITLE))
         $(EXTRA_HEADERS)
         $(EXTRA_HEADERS2)
     )
     $(T body,
+        $(NAVBAR)
         $(LAYOUT_PREFIX)
         $(DIVC container,
             $(SIDEBAR)
@@ -45,10 +47,19 @@ EXTRA_FOOTERS=
 LAYOUT_SUFFIX=
 _=
 
+NAVBAR=
+<nav class="navbar">
+    $(LINK2 index.html, Top)
+    $(LINK2 $(PROJECT_URL), Project)
+    $(LINK2 $(PROJECT_URL)/issues, Issue)
+</nav>
+_=
+
 SIDEBAR=
 $(DIVC sidebar-underbar)
 $(DIVC sidebar,
     $(DIVC head,
+        <a class="githublinkimg" href="$(PROJECT_URL)"><img src="img/GitHub_Invertocat_Black.svg" width="32" height="32" alt="GitHub"></a>
         $(H2 $(PROJECT_NAME))
         $(P $(SPANC smallprint, $(B version:) $(PROJECT_VERSION) $(SPANC separator, $(BR))
             )

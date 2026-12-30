@@ -1,6 +1,6 @@
 _=Macros for customizing the output for a particular project
 
-
+PROJECT_URL=https://github.com/shoo/voile
 _=
 
 MENU_DUBPKG =$3

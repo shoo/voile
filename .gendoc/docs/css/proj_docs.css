@@ -30,6 +30,40 @@ code, pre
     font-family: "Migu 1M", SFMono-Regular, "IPAGothic", Consolas, "Bitstream Vera Sans Mono", "Andale Mono", Monaco, "DejaVu Sans Mono", "Lucida Console", monospace;
 }
 
+/* 上部のナビゲーションバー。下スクロール時に隠す処理は js/navbar.js で行う */
+html
+{
+    /* ページ内リンクの移動先がナビゲーションバーに隠れないようにする */
+    scroll-padding-top: 3rem;
+}
+
+.navbar
+{
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    display: flex;
+    height: 2.5rem;
+    padding: 0 15px;
+    background: #742620;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+    transition: transform 0.25s ease-out;
+}
+
+.navbar a
+{
+    display: flex;
+    align-items: center;
+    padding: 0 1em;
+    color: white;
+    text-decoration: none;
+}
+
+.navbar a:hover
+{
+    background: #993333;
+}
+
 /* This is needed so that sidebar-underbar stretches to the bottom of the page */
 body > .container
 {
@@ -536,6 +570,24 @@ dt.ddoc_decl:hover .ddoc_decl_anchor
     border-bottom: 1px solid #993333;
     font-size: 1em;
     margin-right: -1em;
+}
+
+.sidebar .githublinkimg
+{
+    float: right;
+    margin-left: 8px;
+}
+
+.sidebar .githublinkimg img
+{
+    display: block;
+}
+
+/* 見出しの下線が GitHub アイコンの下まで伸びないようにする */
+.sidebar .githublinkimg + h2
+{
+    display: flow-root;
+    margin-right: 0;
 }
 
 .sidebar ul
