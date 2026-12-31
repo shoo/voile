@@ -1521,6 +1521,70 @@ public:
  */
 abstract class RotationLogger(BaseLogger): Logger
 {
+private:
+	import core.time: Duration, minutes, MonoTime;
+	
+	// 失敗が続くと、1件記録するたびにログ全体をコピーすることになるため、間隔を空ける
+	Duration _retryInterval = 1.minutes;
+	MonoTime _retryTime;
+	bool _suspended;
+	
+	bool canRotate() @safe
+	{
+		return !_suspended || MonoTime.currTime >= _retryTime;
+	}
+	
+	void suspendRotation() @safe
+	{
+		_suspended = true;
+		_retryTime = MonoTime.currTime + _retryInterval;
+	}
+	
+	// 前回の記録でファイルを開けなかった場合に、もう一度開く
+	void openIfClosed() @safe
+	{
+		if (logger is null)
+			logger = createLogger(currFilePath, logLevel, CreateFolder.yes);
+	}
+	
+	// fromの内容をtoへ移す。失敗した場合は、fromの内容を残してfalseを返す
+	static bool moveLogFile(string from, string to) @safe
+	{
+		import std.file: copy, exists, mkdirRecurse, remove, rename;
+		import std.path: dirName;
+		import std.stdio: File;
+		const existed = to.exists;
+		try
+		{
+			mkdirRecurse(to.dirName);
+			try
+			{
+				rename(from, to);
+				return true;
+			}
+			catch (Exception)
+			{
+				// Windowsでほかのプロセスが開いているファイルは、名前の変更も削除も
+				// できないが、切り詰めることはできる
+				copy(from, to);
+				File(from, "wb").close();
+				return true;
+			}
+		}
+		catch (Exception)
+		{
+			try
+			{
+				if (!existed && to.exists)
+					remove(to);
+			}
+			catch (Exception)
+			{
+				// 複製を消せなくても、元のファイルへの記録を優先する
+			}
+			return false;
+		}
+	}
 protected:
 	import voile.handler;
 	///
@@ -1555,38 +1619,53 @@ protected:
 	/***************************************************************************
 	 * ログローテート
 	 * 
+	 * 現在のファイルの名前を変えて退避する。名前を変えられない場合は、内容を退避先へコピーし、
+	 * 現在のファイルを0バイトに切り詰める。コピーと切り詰めの間に、ほかのプロセスが同じ
+	 * ファイルに書いた記録は失われることがある。
+	 * 
+	 * どちらもできない場合は、例外を投げずに現在のファイルへの記録を続け、しばらくの間は
+	 * ローテーションを試みない。`onRotated` は、成功した場合だけ呼ばれる。
+	 * 
 	 * Params:
 	 *      oldFilePath = ローテーション前のファイルで、バックアップ先に保存するファイル名。
 	 *      newFilePath = ローテーション後のファイルで、新しくログを記録し始めるファイル名。
 	 */
 	void rotate(string oldFilePath, string newFilePath) @trusted
 	{
-		import std.file;
-		import std.path;
-		// 現在のファイルを閉じる
-		destroy(logger);
+		import std.file: exists, remove;
+		import std.path: buildPath, isAbsolute;
+		// 現在のファイルを閉じる。開き直しに失敗したときに、破棄したロガーを使わないようにする
+		if (logger !is null)
+			destroy(logger);
+		logger = null;
 		
 		// バックアップディレクトリの考慮
 		auto backupFilePath = oldFilePath;
 		if (backupDirPath.length > 0 && !oldFilePath.isAbsolute)
-		{
 			backupFilePath = backupDirPath.buildPath(oldFilePath);
-			if (backupDirPath.exists && !backupFilePath.dirName.exists)
-				mkdirRecurse(backupFilePath.dirName);
-		}
 		
-		// 現在のファイル名をoldNameに変更する
-		try std.file.rename(currFilePath, backupFilePath);
-		catch (Exception e)
+		if (!moveLogFile(currFilePath, backupFilePath))
 		{
-			// 失敗したらコピー＆削除
-			std.file.copy(currFilePath, backupFilePath);
-			std.file.remove(currFilePath);
+			suspendRotation();
+			openIfClosed();
+			return;
+		}
+		_suspended = false;
+		
+		// 切り詰めた場合は空のファイルが残るため、別の名前で記録を始めるなら削除する
+		if (currFilePath != newFilePath && currFilePath.exists)
+		{
+			try
+				remove(currFilePath);
+			catch (Exception)
+			{
+				// 空のファイルが残っても、記録には影響しない
+			}
 		}
 		
 		// 新しいLoggerを開く
-		logger = createLogger(newFilePath, logLevel, CreateFolder.yes);
 		currFilePath = newFilePath;
+		openIfClosed();
 		
 		// ハンドラ呼び出し
 		onRotated(oldFilePath, newFilePath);
@@ -1625,6 +1704,39 @@ class SizeRotationLogger(BaseLogger): RotationLogger!BaseLogger
 {
 private:
 	size_t _threshold;
+	
+	string makeBackupFilePath() @trusted
+	{
+		import std.file, std.path, std.conv, std.string, std.format;
+		auto baseLogName = currFilePath.baseName(currFilePath.extension);
+		auto blobName = baseLogName ~ "-*" ~ currFilePath.extension;
+		size_t latestNumber = 0;
+		size_t maxSpace = 1;
+		auto backupDir = backupDirPath.length > 0 ? backupDirPath : currFilePath.dirName;
+		mkdirRecurse(backupDir);
+		foreach (de; dirEntries(backupDir, blobName, SpanMode.shallow))
+		{
+			if (!de.isFile)
+				continue;
+			auto scannedBaseLogName = de.name.baseName(de.name.extension);
+			auto idx = scannedBaseLogName.lastIndexOf("-");
+			assert(idx != -1);
+			try
+			{
+				auto number = scannedBaseLogName[idx + 1 .. $].to!size_t();
+				if (number > latestNumber)
+					latestNumber = number;
+			}
+			catch (Exception)
+				continue;
+			if (scannedBaseLogName.length - idx - 1 > maxSpace)
+				maxSpace = scannedBaseLogName.length - idx;
+		}
+		latestNumber++;
+		auto oldBaseName = format("%s-%0" ~ to!string(maxSpace) ~ "d%s",
+			baseLogName, latestNumber, currFilePath.extension);
+		return backupDir.buildPath(oldBaseName);
+	}
 public:
 	///
 	this(in string fn, const LogLevel lv = LogLevel.all,
@@ -1643,36 +1755,20 @@ public:
 	///
 	override void writeLogMsg(ref LogEntry payload) @trusted
 	{
-		import std.file, std.path, std.conv, std.string, std.exception, std.regex, std.format;
-		if (std.file.getSize(currFilePath) >= _threshold)
+		import std.file: getSize;
+		openIfClosed();
+		if (canRotate && getSize(currFilePath) >= _threshold)
 		{
-			auto baseLogName = currFilePath.baseName(currFilePath.extension);
-			auto blobName = baseLogName ~ "-*" ~ currFilePath.extension;
-			size_t latestNumber = 0;
-			size_t maxSpace = 1;
-			auto backupDir = backupDirPath.length > 0 ? backupDirPath : currFilePath.dirName;
-			foreach (de; dirEntries(backupDir, blobName, SpanMode.shallow))
+			string backupFilePath;
+			try
+				backupFilePath = makeBackupFilePath();
+			catch (Exception)
 			{
-				if (!de.isFile)
-					continue;
-				auto scannedBaseLogName = de.name.baseName(de.name.extension);
-				auto idx = scannedBaseLogName.lastIndexOf("-");
-				assert(idx != -1);
-				try
-				{
-					auto number = scannedBaseLogName[idx + 1 .. $].to!size_t();
-					if (number > latestNumber)
-						latestNumber = number;
-				}
-				catch (Exception)
-					continue;
-				if (scannedBaseLogName.length - idx - 1 > maxSpace)
-					maxSpace = scannedBaseLogName.length - idx;
+				// 退避先を調べられなくても、現在のファイルへの記録を続ける
+				suspendRotation();
 			}
-			latestNumber++;
-			auto oldBaseName = format("%s-%0" ~ to!string(maxSpace) ~ "d%s",
-				baseLogName, latestNumber, currFilePath.extension);
-			rotate(backupDir.buildPath(oldBaseName), currFilePath);
+			if (backupFilePath.length > 0)
+				rotate(backupFilePath, currFilePath);
 		}
 		logger.writeLogMsg(payload);
 	}
@@ -1859,10 +1955,15 @@ public:
 	override void writeLogMsg(ref LogEntry payload) @safe
 	{
 		import std.file, std.path, std.format;
-		if (payload.timestamp >= _nextRotateTime)
+		openIfClosed();
+		if (payload.timestamp >= _nextRotateTime && canRotate)
 		{
+			// 失敗した場合は、元の期間の名前で退避できるように、期間を進めずに再試行する
 			scope (exit)
-				rollTime();
+			{
+				if (!_suspended)
+					rollTime();
+			}
 			auto baseLogName = currFilePath.baseName(currFilePath.extension);
 			auto ot = _currRotateTime;
 			string oldBaseName;
@@ -1887,7 +1988,7 @@ public:
 			while (oldFilePath.exists)
 			{
 				oldFilePath = backupDir.buildPath(
-					format("%s-%d%s", baseLogName, oldBaseName, dupIndex, currFilePath.extension));
+					format("%s-%d%s", oldBaseName, dupIndex, currFilePath.extension));
 				dupIndex++;
 			}
 			rotate(oldFilePath, currFilePath);
@@ -1957,6 +2058,219 @@ public:
 	assert(fs.exists("bkup/test-20221106.log"));
 	assert(logger._currRotateTime is next);
 	assert(logger._nextRotateTime > currTime);
+}
+
+// ほかで開かれているファイルでも、記録を失わずに切り替える
+@system unittest
+{
+	import std.algorithm: count;
+	import std.conv: text;
+	import std.datetime: DateTime, SysTime;
+	import std.file: readText;
+	import std.json: parseJSON;
+	import std.stdio: File;
+	import voile.fs;
+	auto fs = createDisposableDir("ut");
+	{
+		auto path = fs.absolutePath("size.json");
+		auto logger = new SizeRotationLogger!JsonFileLogger(path, threshold: 10);
+		scope (exit)
+			logger.logger.destroy();
+		auto other = File(path, "rb");
+		foreach (i; 0 .. 4)
+			logger.info("record", i);
+		foreach (i, name; ["size-1.json", "size-2.json", "size-3.json", "size.json"])
+		{
+			auto json = fs.absolutePath(name).readText.parseJSON.array;
+			assert(json.length == 1);
+			assert(json[0]["msg"].str == text("record", i));
+		}
+		assert(!fs.exists("size-4.json"));
+	}
+	{
+		auto path = fs.absolutePath("date.log");
+		auto logger = new DateRotationLogger!TextFileLogger(path);
+		scope (exit)
+			logger.logger.destroy();
+		logger.info("record0");
+		auto other = File(path, "rb");
+		logger._currRotateTime = SysTime(DateTime(2022, 11, 6));
+		logger._nextRotateTime = SysTime(DateTime(2022, 11, 7));
+		logger.info("record1");
+		logger.info("record2");
+		assert(fs.absolutePath("date-20221106.log").readText.count("record") == 1);
+		assert(path.readText.count("record") == 2);
+	}
+}
+
+// 切り替えられない場合は、元のファイルへの記録を続け、間隔を空けて再試行する
+@system unittest
+{
+	import core.time: hours, MonoTime;
+	import std.algorithm: count;
+	import std.datetime: DateTime, SysTime;
+	import std.file: readText, remove, rmdir, write;
+	import std.range: walkLength;
+	import voile.fs;
+	void test(Base)(string name, string rotatedName, void delegate(Base) makeDue)
+	{
+		auto fs = createDisposableDir("ut");
+		auto path = fs.absolutePath(name);
+		auto backupDir = fs.absolutePath("bkup");
+		size_t created;
+		auto logger = new class(path, backupDir) Base
+		{
+			this(string fn, string dir)
+			{
+				super(fn, LogLevel.all, dir);
+			}
+			protected override TextFileLogger createLogger(string fn, LogLevel lv, CreateFolder cf)
+			{
+				created++;
+				return super.createLogger(fn, lv, cf);
+			}
+		};
+		scope (exit)
+			logger.logger.destroy();
+		size_t rotated;
+		logger.onRotated ~= (string oldPath, string newPath)
+		{
+			assert(oldPath != newPath);
+			rotated++;
+		};
+		logger.info("record0");
+		assert(created == 1);
+		
+		// 退避先のフォルダーと同じ名前のファイルを置いて、失敗させる
+		backupDir.rmdir();
+		backupDir.write("");
+		makeDue(logger);
+		logger.info("record1");
+		assert(logger._suspended);
+		const createdOnFailure = created;
+		logger.info("record2");
+		assert(created == createdOnFailure);
+		assert(path.readText.count("record") == 3);
+		assert(fs.entries("*").walkLength == 2);
+		assert(rotated == 0);
+		
+		// 原因を除いても、間隔が過ぎるまでは再試行しない
+		backupDir.remove();
+		logger.info("record3");
+		assert(rotated == 0);
+		logger._retryTime = MonoTime.currTime - 1.hours;
+		logger.info("record4");
+		assert(rotated == 1);
+		assert(!logger._suspended);
+		assert(fs.absolutePath("bkup/" ~ rotatedName).readText.count("record") == 4);
+		assert(path.readText.count("record") == 1);
+	}
+	alias SL = SizeRotationLogger!TextFileLogger;
+	alias DL = DateRotationLogger!TextFileLogger;
+	test!SL("size.log", "size-1.log", (SL logger) { logger._threshold = 1; });
+	test!DL("date.log", "date-20221106.log", (DL logger)
+	{
+		logger._currRotateTime = SysTime(DateTime(2022, 11, 6));
+		logger._nextRotateTime = SysTime(DateTime(2022, 11, 7));
+	});
+}
+
+// ファイルを移せない場合は、複製を残さず、元からあった退避先のファイルは消さない
+@system unittest
+{
+	import std.file: exists, readText, write;
+	import voile.fs;
+	alias RL = RotationLogger!TextFileLogger;
+	auto fs = createDisposableDir("ut");
+	auto from = fs.absolutePath("from.log");
+	auto to = fs.absolutePath("to.log");
+	assert(!RL.moveLogFile(from, to));
+	assert(!to.exists);
+	to.write("keep");
+	assert(!RL.moveLogFile(from, to));
+	assert(to.readText == "keep");
+	from.write("log");
+	to = fs.absolutePath("new/to.log");
+	assert(RL.moveLogFile(from, to));
+	assert(to.readText == "log");
+	assert(!from.exists);
+	// Windowsでは、メモリマップ中のファイルはコピーできるが、切り詰められない
+	version (Windows)
+	{
+		import std.mmfile: MmFile;
+		from.write("log");
+		to = fs.absolutePath("mapped.log");
+		auto mapped = new MmFile(from);
+		assert(!RL.moveLogFile(from, to));
+		assert(!to.exists);
+		destroy(mapped);
+		assert(from.readText == "log");
+	}
+}
+
+// 切り替えた後のファイルを開けなかった場合は、次の記録で開き直す
+@system unittest
+{
+	import std.algorithm: count;
+	import std.exception: assertThrown;
+	import std.file: readText;
+	import voile.fs;
+	auto fs = createDisposableDir("ut");
+	auto path = fs.absolutePath("test.log");
+	bool fail;
+	auto logger = new class(path) SizeRotationLogger!TextFileLogger
+	{
+		this(string fn)
+		{
+			super(fn, threshold: 1);
+		}
+		protected override TextFileLogger createLogger(string fn, LogLevel lv, CreateFolder cf)
+		{
+			if (fail)
+				throw new Exception("test");
+			return super.createLogger(fn, lv, cf);
+		}
+	};
+	scope (exit)
+		logger.logger.destroy();
+	logger.info("record0");
+	fail = true;
+	assertThrown(logger.info("record1"));
+	assertThrown(logger.info("record2"));
+	fail = false;
+	logger.info("record3");
+	assert(fs.absolutePath("test-1.log").readText.count("record0") == 1);
+	assert(path.readText.count("record3") == 1);
+	
+	// onRotatedの例外は、記録の呼び出し元に伝わる
+	logger.onRotated ~= (string oldPath, string newPath)
+	{
+		throw new Exception(oldPath ~ newPath);
+	};
+	assertThrown(logger.info("record4"));
+	assert(fs.exists("test-2.log"));
+	assert(!logger._suspended);
+}
+
+// DateRotationLoggerは、退避先に同じ名前のファイルがあると番号を付ける
+@system unittest
+{
+	import std.datetime: DateTime, SysTime;
+	import std.file: write;
+	import voile.fs;
+	auto fs = createDisposableDir("ut");
+	fs.absolutePath("test-20221106.log").write("");
+	auto logger = new DateRotationLogger!TextFileLogger(fs.absolutePath("test.log"));
+	scope (exit)
+		logger.logger.destroy();
+	foreach (name; ["test-20221106-1.log", "test-20221106-2.log"])
+	{
+		logger._currRotateTime = SysTime(DateTime(2022, 11, 6));
+		logger._nextRotateTime = SysTime(DateTime(2022, 11, 7));
+		assert(!fs.exists(name));
+		logger.info("test");
+		assert(fs.exists(name));
+	}
 }
 
 /*******************************************************************************
