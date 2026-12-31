@@ -354,27 +354,51 @@ public:
 
 /*******************************************************************************
  * テキストファイルのロガー
+ * 
+ * `autoflush` が `true` の場合は、1件記録するごとにファイルへ書き出す。
+ * 無効にするのは、記録先がネットワークドライブや、書き込みキャッシュを無効にした
+ * 外付けドライブの場合だけにすること。1件ごとの書き出しが負荷になることがある。
+ * 無効にすると、異常終了したときに、書き出していない記録が失われる。
+ * 
+ * ファイル名を渡した場合の改行は `\n` である。`File` を渡した場合は、開いたときの
+ * モードに従い、Windows のテキストモードでは `\r\n` になる。
  */
 class TextFileLogger: FileLogger
 {
 	import std.concurrency: Tid;
 	import std.datetime: SysTime;
 	import std.stdio: File;
-	
-	///
-	this(in string fn, const LogLevel lv = LogLevel.all) @safe
+private:
+	bool _autoflush;
+public:
+	/***************************************************************************
+	 * コンストラクタ
+	 * 
+	 * Params:
+	 *      fn                   = 記録するファイルの名前
+	 *      lv                   = ログレベル
+	 *      createFileNameFolder = ファイルを置くフォルダーを作るかどうか
+	 *      file                 = 記録するファイル
+	 *      autoflush            = 1件記録するごとに書き出すかどうか
+	 */
+	this(in string fn, const LogLevel lv = LogLevel.all, bool autoflush = true) @safe
 	{
-		this(fn, lv, CreateFolder.yes);
+		this(fn, lv, CreateFolder.yes, autoflush);
 	}
 	/// ditto
-	this(in string fn, const LogLevel lv, CreateFolder createFileNameFolder) @safe
+	this(in string fn, const LogLevel lv, CreateFolder createFileNameFolder,
+		bool autoflush = true) @safe
 	{
 		super(fn, lv, createFileNameFolder);
+		// 基底クラスはテキストモードで開くため、OSによらず改行が\nになるように開き直す
+		file_.open(fn, "ab");
+		_autoflush = autoflush;
 	}
 	/// ditto
-	this(File file, const LogLevel lv = LogLevel.all) @safe
+	this(File file, const LogLevel lv = LogLevel.all, bool autoflush = true) @safe
 	{
 		super(file, lv);
+		_autoflush = autoflush;
 	}
 	///
 	override protected void beginLogMsg(string file, int line, string funcName,
@@ -403,12 +427,162 @@ class TextFileLogger: FileLogger
 	override protected void finishLogMsg()
 	{
 		this.file.lockingTextWriter().put("\n");
+		if (_autoflush)
+			flush();
+	}
+	
+	/***************************************************************************
+	 * 書き出していない記録を、ファイルへ書き出す
+	 */
+	void flush() @safe
+	{
 		this.file.flush();
 	}
 }
 
 /*******************************************************************************
+ * 末尾に終端があるファイルへ、終端の前に追記する
+ * 
+ * 記録をためておき、終端と一緒にまとめて書く。書き出しと書き出しの間はファイルに
+ * 触れないため、その間に異常終了しても、終端が揃ったファイルが残る。
+ */
+private struct FooterFileWriter
+{
+private:
+	import std.stdio: File;
+	
+	enum size_t bufferSize = 4096;
+	
+	File _file;
+	string _footer;
+	bool _autoflush;
+	// 終端を書き始める位置。改行のバイト数はファイルの開き方で変わるため、位置で覚える
+	long _pos;
+	char _last;
+	// GCによる破棄の途中でも読めるように、GC管理外のメモリを使用する。
+	// std.container.Arrayはデストラクタが@systemで、ロガーの派生クラスを@safeにできなくなる
+	char* _ptr;
+	size_t _length;
+	size_t _capacity;
+public:
+	@disable this(this);
+	
+	/***************************************************************************
+	 * コンストラクタ
+	 * 
+	 * Params:
+	 *      file      = 読み書きと位置の移動ができるファイル
+	 *      initial   = ファイルが空の場合に書く雛形
+	 *      tag       = 既存のファイルの末尾から探す、終端の目印
+	 *      footer    = 記録の後に書く終端
+	 *      autoflush = 1件ごとに書き出すかどうか
+	 */
+	this(File file, string initial, string tag, string footer, bool autoflush)
+	{
+		import std.algorithm: endsWith, min, stripRight;
+		import std.ascii: isWhite;
+		import std.exception: enforce;
+		import std.stdio: SEEK_END;
+		import std.string: representation;
+		_file = file;
+		_footer = footer;
+		_autoflush = autoflush;
+		if (_file.size == 0)
+		{
+			_file.lockingTextWriter().put(initial);
+			_file.flush();
+		}
+		ubyte[64] buf;
+		const size = _file.size;
+		const len = cast(size_t)min(size, buf.length);
+		_file.seek(-cast(long)len, SEEK_END);
+		auto tail = _file.rawRead(buf[0 .. len]).stripRight!(c => c.isWhite);
+		enforce(tail.endsWith(tag.representation), "The log file does not end with `" ~ tag ~ "`.");
+		const trimmed = tail[0 .. $ - tag.length].stripRight!(c => c.isWhite);
+		enforce(trimmed.length > 0, "The log file has no content before `" ~ tag ~ "`.");
+		_pos = size - len + trimmed.length;
+		_last = trimmed[$ - 1];
+	}
+	
+	///
+	~this() @trusted
+	{
+		import core.memory: pureFree;
+		pureFree(_ptr);
+		_ptr = null;
+	}
+	
+	/// 最後の記録(ない場合は雛形)が、指定した文字で終わるかどうか
+	bool endsWith(char c) const
+	{
+		return _last == c;
+	}
+	
+	/// 書き出していない記録がないかどうか
+	bool empty() const
+	{
+		return _length == 0;
+	}
+	
+	/// 書き出す時期かどうか
+	bool needsFlush() const
+	{
+		return _autoflush || _length >= bufferSize;
+	}
+	
+	/// 記録をためる
+	void put(scope const(char)[] str)
+	{
+		import core.exception: onOutOfMemoryError;
+		import core.memory: pureRealloc;
+		import std.algorithm: max;
+		if (str.length == 0)
+			return;
+		const required = _length + str.length;
+		if (required > _capacity)
+		{
+			const newCapacity = max(required, _capacity * 2, bufferSize);
+			auto newPtr = cast(char*)pureRealloc(_ptr, newCapacity);
+			if (newPtr is null)
+				onOutOfMemoryError();
+			_ptr = newPtr;
+			_capacity = newCapacity;
+		}
+		_ptr[_length .. required] = str[];
+		_length = required;
+		_last = str[$ - 1];
+	}
+	
+	/// ためた記録と終端を、ファイルへ書き出す
+	void flush()
+	{
+		if (empty)
+			return;
+		_file.seek(_pos);
+		_file.lockingTextWriter().put(_ptr[0 .. _length]);
+		const pos = _file.tell;
+		_file.lockingTextWriter().put(_footer);
+		_file.flush();
+		// 失敗した場合に同じ位置から書き直せるように、成功してから進める
+		_pos = pos;
+		_length = 0;
+	}
+}
+
+/*******************************************************************************
  * JSONファイルのロガー
+ * 
+ * `autoflush` が `true` の場合は、1件記録するごとにファイルへ書き出す。
+ * 無効にするのは、記録先がネットワークドライブや、書き込みキャッシュを無効にした
+ * 外付けドライブの場合だけにすること。1件ごとの書き出しが負荷になることがある。
+ * 無効にすると、異常終了したときに、書き出していない記録が失われる。
+ * 
+ * ファイル名を渡した場合の改行は `\n` である。`File` を渡した場合は、開いたときの
+ * モードに従い、Windows のテキストモードでは `\r\n` になる。
+ * 
+ * 渡す `File` は、読み書きと位置の移動ができるように、新規なら `"w+b"`、既存のファイルなら
+ * `"r+b"` などで開く。空のファイルには雛形を書き、既存のファイルには末尾の `]` の前に追記する。
+ * 既存のファイルの末尾に `]` がない場合は、内容を壊さないように例外を投げる。
  */
 class JsonFileLogger: Logger
 {
@@ -417,15 +591,37 @@ private:
 	import std.datetime: SysTime;
 	import std.stdio: File;
 	File _file;
+	FooterFileWriter _writer;
 	string _filename;
-public:
-	///
-	this(in string fn, const LogLevel lv = LogLevel.all) @safe
+	
+	void writeOut() @trusted
 	{
-		this(fn, lv, CreateFolder.yes);
+		import std.stdio: LockType;
+		if (_writer.empty)
+			return;
+		_file.lock(LockType.readWrite);
+		scope (exit)
+			_file.unlock();
+		_writer.flush();
+	}
+public:
+	/***************************************************************************
+	 * コンストラクタ
+	 * 
+	 * Params:
+	 *      fn                   = 記録するファイルの名前
+	 *      lv                   = ログレベル
+	 *      createFileNameFolder = ファイルを置くフォルダーを作るかどうか
+	 *      file                 = 記録するファイル
+	 *      autoflush            = 1件記録するごとに書き出すかどうか
+	 */
+	this(in string fn, const LogLevel lv = LogLevel.all, bool autoflush = true) @safe
+	{
+		this(fn, lv, CreateFolder.yes, autoflush);
 	}
 	/// ditto
-	this(in string fn, const LogLevel lv, CreateFolder createFileNameFolder) @trusted
+	this(in string fn, const LogLevel lv, CreateFolder createFileNameFolder,
+		bool autoflush = true) @trusted
 	{
 
 		import std.file : exists, mkdirRecurse;
@@ -442,71 +638,76 @@ public:
 			                       " created in '", d,"' could not be created."));
 		}
 		_file.open(_filename, _filename.exists ? "r+b": "w+b");
-		_file.seek(0, SEEK_END);
-		if (_file.tell() == 0)
-		{
-			_file.rawWrite("[]\n");
-			_file.flush();
-			_file.seek(-2, SEEK_END);
-			_file.flush();
-		}
-		else
-		{
-			_file.seek(-3, SEEK_END);
-		}
+		_writer = FooterFileWriter(_file, "[]\n", "]", "\n]\n", autoflush);
 	}
 	/// ditto
-	this(File file, const LogLevel lv = LogLevel.all) @safe
+	this(File file, const LogLevel lv = LogLevel.all, bool autoflush = true) @trusted
 	{
 		super(lv);
 		_file = file;
+		_writer = FooterFileWriter(_file, "[]\n", "]", "\n]\n", autoflush);
 	}
+	
+	/***************************************************************************
+	 * デストラクタ
+	 * 
+	 * 書き出していない記録を、ファイルへ書き出す
+	 */
+	~this() @trusted
+	{
+		// GCによる破棄の途中では例外を生成できないため、書き出せない場合は事前に除く
+		if (!_file.isOpen)
+			return;
+		try
+			writeOut();
+		catch (Exception)
+		{
+			// 破棄を続ける
+		}
+	}
+	
 	///
 	override void writeLogMsg(ref LogEntry payload) @trusted
 	{
 		import std.format: formattedWrite;
 		import std.json: JSONValue;
-		import core.stdc.stdio;
-		import std.stdio;
-		_file.lock(LockType.readWrite);
-		scope (exit)
-			_file.unlock();
-		char[1] buf;
-		_file.rawRead(buf[]);
-		auto writer = _file.lockingBinaryWriter();
-		if (buf[0] != '\n')
+		synchronized (this)
 		{
-			_file.seek(-2, SEEK_END);
-			writer.put("\n");
+			_writer.put(_writer.endsWith('[') ? "\n" : ",\n");
+			_writer.formattedWrite(
+				"{"
+				~`"file":%s,`
+				~`"line":"%s",`
+				~`"funcName":"%s",`
+				~`"prettyFuncName":%s,`
+				~`"moduleName":"%s",`
+				~`"logLevel":"%s",`
+				~`"threadId":"%s",`
+				~`"time":"%s",`
+				~`"msg":%s`
+				~`}`,
+				JSONValue(payload.file).toString,
+				payload.line,
+				payload.funcName,
+				JSONValue(payload.prettyFuncName).toString,
+				payload.moduleName,
+				payload.logLevel,
+				payload.threadId,
+				payload.timestamp.toISOExtString(),
+				JSONValue(payload.msg).toString
+			);
+			if (_writer.needsFlush)
+				writeOut();
 		}
-		else
-		{
-			_file.seek(-3, SEEK_END);
-			writer.put(",\n");
-		}
-		writer.formattedWrite(
-			"{"
-			~`"file":%s,`
-			~`"line":"%s",`
-			~`"funcName":"%s",`
-			~`"prettyFuncName":%s,`
-			~`"moduleName":"%s",`
-			~`"logLevel":"%s",`
-			~`"threadId":"%s",`
-			~`"time":"%s",`
-			~`"msg":%s`
-			~`}`~"\n]\n",
-			JSONValue(payload.file).toString,
-			payload.line,
-			payload.funcName,
-			JSONValue(payload.prettyFuncName).toString,
-			payload.moduleName,
-			payload.logLevel,
-			payload.threadId,
-			payload.timestamp.toISOExtString(),
-			JSONValue(payload.msg).toString
-		);
-		_file.seek(-3, SEEK_END);
+	}
+	
+	/***************************************************************************
+	 * 書き出していない記録を、ファイルへ書き出す
+	 */
+	void flush() @trusted
+	{
+		synchronized (this)
+			writeOut();
 	}
 	
 	///
@@ -598,6 +799,14 @@ public:
 
 /*******************************************************************************
  * JSONファイルのロガー
+ * 
+ * `autoflush` が `true` の場合は、1件記録するごとにファイルへ書き出す。
+ * 無効にするのは、記録先がネットワークドライブや、書き込みキャッシュを無効にした
+ * 外付けドライブの場合だけにすること。1件ごとの書き出しが負荷になることがある。
+ * 無効にすると、異常終了したときに、書き出していない記録が失われる。
+ * 
+ * ファイル名を渡した場合の改行は `\n` である。`File` を渡した場合は、開いたときの
+ * モードに従い、Windows のテキストモードでは `\r\n` になる。
  */
 class JsonLineFileLogger: Logger
 {
@@ -610,13 +819,23 @@ private:
 	bool _autoflush;
 public:
 	
-	///
-	this(in string fn, const LogLevel lv = LogLevel.all, bool autoflush = false) @safe
+	/***************************************************************************
+	 * コンストラクタ
+	 * 
+	 * Params:
+	 *      fn                   = 記録するファイルの名前
+	 *      lv                   = ログレベル
+	 *      createFileNameFolder = ファイルを置くフォルダーを作るかどうか
+	 *      file                 = 記録するファイル
+	 *      autoflush            = 1件記録するごとに書き出すかどうか
+	 */
+	this(in string fn, const LogLevel lv = LogLevel.all, bool autoflush = true) @safe
 	{
 		this(fn, lv, CreateFolder.yes, autoflush);
 	}
 	/// ditto
-	this(in string fn, const LogLevel lv, CreateFolder createFileNameFolder, bool autoflush = false) @safe
+	this(in string fn, const LogLevel lv, CreateFolder createFileNameFolder,
+		bool autoflush = true) @safe
 	{
 		import std.file : exists, mkdirRecurse;
 		import std.path : dirName;
@@ -635,7 +854,7 @@ public:
 		_file.open(_filename, "ab");
 	}
 	/// ditto
-	this(File file, const LogLevel lv = LogLevel.all, bool autoflush = false) @safe
+	this(File file, const LogLevel lv = LogLevel.all, bool autoflush = true) @safe
 	{
 		super(lv);
 		_file = file;
@@ -676,7 +895,9 @@ public:
 			flush();
 	}
 	
-	///
+	/***************************************************************************
+	 * 書き出していない記録を、ファイルへ書き出す
+	 */
 	void flush() @safe
 	{
 		_file.flush();
@@ -770,6 +991,18 @@ public:
 
 /*******************************************************************************
  * XMLファイルのロガー
+ * 
+ * `autoflush` が `true` の場合は、1件記録するごとにファイルへ書き出す。
+ * 無効にするのは、記録先がネットワークドライブや、書き込みキャッシュを無効にした
+ * 外付けドライブの場合だけにすること。1件ごとの書き出しが負荷になることがある。
+ * 無効にすると、異常終了したときに、書き出していない記録が失われる。
+ * 
+ * ファイル名を渡した場合の改行は `\n` である。`File` を渡した場合は、開いたときの
+ * モードに従い、Windows のテキストモードでは `\r\n` になる。
+ * 
+ * 渡す `File` は、読み書きと位置の移動ができるように、新規なら `"w+b"`、既存のファイルなら
+ * `"r+b"` などで開く。空のファイルには雛形を書き、既存のファイルには末尾の `</Log>` の前に追記する。
+ * 既存のファイルの末尾に `</Log>` がない場合は、内容を壊さないように例外を投げる。
  */
 class XmlFileLogger: Logger
 {
@@ -778,15 +1011,33 @@ private:
 	import std.datetime: SysTime;
 	import std.stdio: File;
 	File _file;
+	FooterFileWriter _writer;
 	string _filename;
-public:
-	///
-	this(in string fn, const LogLevel lv = LogLevel.all) @safe
+	
+	enum string _initial = "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<Log>\n</Log>\n";
+	
+	void writeOut() @trusted
 	{
-		this(fn, lv, CreateFolder.yes);
+		_writer.flush();
+	}
+public:
+	/***************************************************************************
+	 * コンストラクタ
+	 * 
+	 * Params:
+	 *      fn                   = 記録するファイルの名前
+	 *      lv                   = ログレベル
+	 *      createFileNameFolder = ファイルを置くフォルダーを作るかどうか
+	 *      file                 = 記録するファイル
+	 *      autoflush            = 1件記録するごとに書き出すかどうか
+	 */
+	this(in string fn, const LogLevel lv = LogLevel.all, bool autoflush = true) @safe
+	{
+		this(fn, lv, CreateFolder.yes, autoflush);
 	}
 	/// ditto
-	this(in string fn, const LogLevel lv, CreateFolder createFileNameFolder) @trusted
+	this(in string fn, const LogLevel lv, CreateFolder createFileNameFolder,
+		bool autoflush = true) @trusted
 	{
 
 		import std.file : exists, mkdirRecurse;
@@ -803,32 +1054,39 @@ public:
 			                       " created in '", d,"' could not be created."));
 		}
 		_file.open(_filename, _filename.exists ? "r+b": "w+b");
-		_file.seek(0, SEEK_END);
-		if (_file.tell() == 0)
-		{
-			_file.rawWrite("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<Log>\n</Log>\n");
-			_file.flush();
-			_file.seek(-7, SEEK_END);
-			_file.flush();
-		}
-		else
-		{
-			_file.seek(-7, SEEK_END);
-		}
+		_writer = FooterFileWriter(_file, _initial, "</Log>", "\n</Log>\n", autoflush);
 	}
 	/// ditto
-	this(File file, const LogLevel lv = LogLevel.all) @safe
+	this(File file, const LogLevel lv = LogLevel.all, bool autoflush = true) @trusted
 	{
 		super(lv);
 		_file = file;
+		_writer = FooterFileWriter(_file, _initial, "</Log>", "\n</Log>\n", autoflush);
 	}
+	
+	/***************************************************************************
+	 * デストラクタ
+	 * 
+	 * 書き出していない記録を、ファイルへ書き出す
+	 */
+	~this() @trusted
+	{
+		// GCによる破棄の途中では例外を生成できないため、書き出せない場合は事前に除く
+		if (!_file.isOpen)
+			return;
+		try
+			writeOut();
+		catch (Exception)
+		{
+			// 破棄を続ける
+		}
+	}
+	
 	///
 	override void writeLogMsg(ref LogEntry payload) @trusted
 	{
 		import std.format: formattedWrite;
 		import std.json: JSONValue;
-		import core.stdc.stdio;
-		import std.stdio;
 		string encode(string str)
 		{
 			import std.string: translate;
@@ -839,30 +1097,43 @@ public:
 				'<': "&lt;",
 				'>': "&gt;"]);
 		}
-		auto writer = _file.lockingBinaryWriter();
-		writer.formattedWrite(
-			"<LogEntry"
-			~` file="%s"`
-			~` line="%s"`
-			~` funcName="%s"`
-			~` prettyFuncName="%s"`
-			~` moduleName="%s"`
-			~` logLevel="%s"`
-			~` threadId="%s"`
-			~` time="%s"`
-			~` msg="%s"`
-			~" />\n</Log>\n",
-			encode(payload.file),
-			payload.line,
-			payload.funcName,
-			encode(payload.prettyFuncName),
-			payload.moduleName,
-			payload.logLevel,
-			payload.threadId,
-			payload.timestamp.toISOExtString(),
-			encode(payload.file)
-		);
-		_file.seek(-7, SEEK_END);
+		synchronized (this)
+		{
+			_writer.put("\n");
+			_writer.formattedWrite(
+				"<LogEntry"
+				~` file="%s"`
+				~` line="%s"`
+				~` funcName="%s"`
+				~` prettyFuncName="%s"`
+				~` moduleName="%s"`
+				~` logLevel="%s"`
+				~` threadId="%s"`
+				~` time="%s"`
+				~` msg="%s"`
+				~" />",
+				encode(payload.file),
+				payload.line,
+				payload.funcName,
+				encode(payload.prettyFuncName),
+				payload.moduleName,
+				payload.logLevel,
+				payload.threadId,
+				payload.timestamp.toISOExtString(),
+				encode(payload.file)
+			);
+			if (_writer.needsFlush)
+				writeOut();
+		}
+	}
+	
+	/***************************************************************************
+	 * 書き出していない記録を、ファイルへ書き出す
+	 */
+	void flush() @trusted
+	{
+		synchronized (this)
+			writeOut();
 	}
 	
 	///
@@ -875,6 +1146,14 @@ public:
 
 /*******************************************************************************
  * CSVファイルのロガー
+ * 
+ * `autoflush` が `true` の場合は、1件記録するごとにファイルへ書き出す。
+ * 無効にするのは、記録先がネットワークドライブや、書き込みキャッシュを無効にした
+ * 外付けドライブの場合だけにすること。1件ごとの書き出しが負荷になることがある。
+ * 無効にすると、異常終了したときに、書き出していない記録が失われる。
+ * 
+ * ファイル名を渡した場合の改行は `\n` である。`File` を渡した場合は、開いたときの
+ * モードに従い、Windows のテキストモードでは `\r\n` になる。
  */
 class CsvFileLogger: Logger
 {
@@ -884,14 +1163,25 @@ private:
 	import std.stdio: File;
 	File _file;
 	string _filename;
+	bool _autoflush;
 public:
-	///
-	this(in string fn, const LogLevel lv = LogLevel.all) @safe
+	/***************************************************************************
+	 * コンストラクタ
+	 * 
+	 * Params:
+	 *      fn                   = 記録するファイルの名前
+	 *      lv                   = ログレベル
+	 *      createFileNameFolder = ファイルを置くフォルダーを作るかどうか
+	 *      file                 = 記録するファイル
+	 *      autoflush            = 1件記録するごとに書き出すかどうか
+	 */
+	this(in string fn, const LogLevel lv = LogLevel.all, bool autoflush = true) @safe
 	{
-		this(fn, lv, CreateFolder.yes);
+		this(fn, lv, CreateFolder.yes, autoflush);
 	}
 	/// ditto
-	this(in string fn, const LogLevel lv, CreateFolder createFileNameFolder) @trusted
+	this(in string fn, const LogLevel lv, CreateFolder createFileNameFolder,
+		bool autoflush = true) @trusted
 	{
 
 		import std.file : exists, mkdirRecurse;
@@ -900,6 +1190,7 @@ public:
 		import core.stdc.stdio;
 		super(lv);
 		_filename = fn;
+		_autoflush = autoflush;
 		if (createFileNameFolder)
 		{
 			auto d = dirName(_filename);
@@ -910,10 +1201,11 @@ public:
 		_file.open(_filename, "a+b");
 	}
 	/// ditto
-	this(File file, const LogLevel lv = LogLevel.all) @safe
+	this(File file, const LogLevel lv = LogLevel.all, bool autoflush = true) @safe
 	{
 		super(lv);
 		_file = file;
+		_autoflush = autoflush;
 	}
 	///
 	override void writeLogMsg(ref LogEntry payload) @trusted
@@ -922,7 +1214,8 @@ public:
 		import std.json: JSONValue;
 		import core.stdc.stdio;
 		import std.stdio;
-		auto writer = _file.lockingBinaryWriter();
+		// lockingBinaryWriterは、Windowsでは破棄のたびに書き出すため使用しない
+		auto writer = _file.lockingTextWriter();
 		writer.formattedWrite(
 			 `%s,`
 			~`%s,`
@@ -944,6 +1237,16 @@ public:
 			payload.timestamp.toISOExtString(),
 			JSONValue(payload.msg).toString
 		);
+		if (_autoflush)
+			flush();
+	}
+	
+	/***************************************************************************
+	 * 書き出していない記録を、ファイルへ書き出す
+	 */
+	void flush() @safe
+	{
+		_file.flush();
 	}
 	
 	///
@@ -955,6 +1258,14 @@ public:
 
 /*******************************************************************************
  * TSVファイルのロガー
+ * 
+ * `autoflush` が `true` の場合は、1件記録するごとにファイルへ書き出す。
+ * 無効にするのは、記録先がネットワークドライブや、書き込みキャッシュを無効にした
+ * 外付けドライブの場合だけにすること。1件ごとの書き出しが負荷になることがある。
+ * 無効にすると、異常終了したときに、書き出していない記録が失われる。
+ * 
+ * ファイル名を渡した場合の改行は `\n` である。`File` を渡した場合は、開いたときの
+ * モードに従い、Windows のテキストモードでは `\r\n` になる。
  */
 class TsvFileLogger: Logger
 {
@@ -964,14 +1275,25 @@ private:
 	import std.stdio: File;
 	File _file;
 	string _filename;
+	bool _autoflush;
 public:
-	///
-	this(in string fn, const LogLevel lv = LogLevel.all) @safe
+	/***************************************************************************
+	 * コンストラクタ
+	 * 
+	 * Params:
+	 *      fn                   = 記録するファイルの名前
+	 *      lv                   = ログレベル
+	 *      createFileNameFolder = ファイルを置くフォルダーを作るかどうか
+	 *      file                 = 記録するファイル
+	 *      autoflush            = 1件記録するごとに書き出すかどうか
+	 */
+	this(in string fn, const LogLevel lv = LogLevel.all, bool autoflush = true) @safe
 	{
-		this(fn, lv, CreateFolder.yes);
+		this(fn, lv, CreateFolder.yes, autoflush);
 	}
 	/// ditto
-	this(in string fn, const LogLevel lv, CreateFolder createFileNameFolder) @trusted
+	this(in string fn, const LogLevel lv, CreateFolder createFileNameFolder,
+		bool autoflush = true) @trusted
 	{
 
 		import std.file : exists, mkdirRecurse;
@@ -980,6 +1302,7 @@ public:
 		import core.stdc.stdio;
 		super(lv);
 		_filename = fn;
+		_autoflush = autoflush;
 		if (createFileNameFolder)
 		{
 			auto d = dirName(_filename);
@@ -990,10 +1313,11 @@ public:
 		_file.open(_filename, "a+b");
 	}
 	/// ditto
-	this(File file, const LogLevel lv = LogLevel.all) @safe
+	this(File file, const LogLevel lv = LogLevel.all, bool autoflush = true) @safe
 	{
 		super(lv);
 		_file = file;
+		_autoflush = autoflush;
 	}
 	///
 	override void writeLogMsg(ref LogEntry payload) @trusted
@@ -1002,7 +1326,8 @@ public:
 		import std.json: JSONValue;
 		import core.stdc.stdio;
 		import std.stdio;
-		auto writer = _file.lockingBinaryWriter();
+		// lockingBinaryWriterは、Windowsでは破棄のたびに書き出すため使用しない
+		auto writer = _file.lockingTextWriter();
 		writer.formattedWrite(
 			 "%s\t"
 			~"%s\t"
@@ -1022,6 +1347,16 @@ public:
 			payload.timestamp.toISOExtString(),
 			JSONValue(payload.msg).toString
 		);
+		if (_autoflush)
+			flush();
+	}
+	
+	/***************************************************************************
+	 * 書き出していない記録を、ファイルへ書き出す
+	 */
+	void flush() @safe
+	{
+		_file.flush();
 	}
 	
 	///
@@ -1031,6 +1366,155 @@ public:
 	}
 }
 
+
+// ファイルへ保存するロガーの、書き出しの時期と改行
+@system unittest
+{
+	import std.algorithm: canFind;
+	import std.file: getSize, readText;
+	import std.meta: AliasSeq;
+	import std.stdio: File;
+	import voile.fs;
+	auto fs = createDisposableDir("ut");
+	static foreach (L; AliasSeq!(TextFileLogger, JsonFileLogger, JsonLineFileLogger,
+		XmlFileLogger, CsvFileLogger, TsvFileLogger))
+	{{
+		auto path = fs.absolutePath(L.stringof ~ "-default.log");
+		auto logger = new L(path);
+		const initSize = path.getSize;
+		logger.info("テスト");
+		const size1 = path.getSize;
+		assert(size1 > initSize);
+		logger.info("テスト");
+		assert(path.getSize > size1);
+		logger.destroy();
+		assert(!path.readText.canFind('\r'));
+		// XmlFileLoggerとTsvFileLoggerはメッセージを出力しない
+		static if (!is(L == XmlFileLogger) && !is(L == TsvFileLogger))
+			assert(path.readText.canFind("テスト"));
+		
+		path = fs.absolutePath(L.stringof ~ "-manual.log");
+		logger = new L(path, autoflush: false);
+		logger.info("test");
+		assert(path.getSize == initSize);
+		logger.flush();
+		assert(path.getSize > initSize);
+		const flushedSize = path.getSize;
+		logger.info("test");
+		assert(path.getSize == flushedSize);
+		logger.destroy();
+		assert(path.getSize > flushedSize);
+		
+		// 改行は、渡されたFileの開き方に従う
+		foreach (mode; ["w+", "w+b"])
+		{
+			path = fs.absolutePath(L.stringof ~ "-file.log");
+			logger = new L(File(path, mode));
+			logger.info("test");
+			logger.destroy();
+			version (Windows)
+				assert(path.readText.canFind("\r\n") == (mode == "w+"));
+			else
+				assert(!path.readText.canFind('\r'));
+		}
+	}}
+}
+
+// JsonFileLoggerとXmlFileLoggerは、どの時点でも正しい形式のファイルを残す
+@system unittest
+{
+	import std.algorithm: count, endsWith;
+	import std.array: replicate;
+	import std.exception: assertThrown;
+	import std.file: exists, readText, remove, write;
+	import std.json: parseJSON;
+	import std.meta: AliasSeq;
+	import std.stdio: File;
+	import std.string: strip;
+	import voile.fs;
+	auto fs = createDisposableDir("ut");
+	auto path = fs.absolutePath("test.log");
+	static foreach (L; AliasSeq!(JsonFileLogger, XmlFileLogger))
+	{{
+		size_t countRecords()
+		{
+			auto text = path.readText;
+			static if (is(L == JsonFileLogger))
+			{
+				return text.parseJSON.array.length;
+			}
+			else
+			{
+				assert(text.count("</Log>") == 1);
+				assert(text.strip.endsWith("</Log>"));
+				return text.count("<LogEntry ");
+			}
+		}
+		foreach (suffix; ["", "b"]) foreach (autoflush; [true, false])
+		{
+			if (path.exists)
+				path.remove();
+			// 新規作成に続けて、既存のファイルへ追記する
+			foreach (n, mode; ["w+", "r+"])
+			{
+				auto logger = new L(File(path, mode ~ suffix), autoflush: autoflush);
+				foreach (i; 0 .. 3)
+				{
+					logger.info("test");
+					assert(countRecords() == n * 3 + (autoflush ? i + 1 : 0));
+				}
+				logger.destroy();
+				assert(countRecords() == n * 3 + 3);
+			}
+		}
+		
+		// ためられる量を超えると、flushを呼ばなくても書き出す
+		path.remove();
+		auto logger = new L(path, autoflush: false);
+		foreach (i; 0 .. 100)
+			logger.info("test");
+		assert(countRecords() > 0);
+		assert(countRecords() < 100);
+		logger.destroy();
+		assert(countRecords() == 100);
+		
+		// 終端がないファイルには追記しない
+		path.write("x".replicate(100));
+		assertThrown(new L(path));
+		assert(path.readText == "x".replicate(100));
+	}}
+}
+
+// JsonFileLoggerとXmlFileLoggerは、GCで破棄された場合も記録を書き出す
+@system unittest
+{
+	import core.memory: GC;
+	import core.thread: Thread;
+	import std.algorithm: any, canFind;
+	import std.conv: text;
+	import std.file: readText;
+	import std.meta: AliasSeq;
+	import std.range: iota;
+	import voile.fs;
+	auto fs = createDisposableDir("ut");
+	static foreach (L; AliasSeq!(JsonFileLogger, XmlFileLogger))
+	{{
+		string getPath(size_t i)
+		{
+			return fs.absolutePath(text(L.stringof, i, ".log"));
+		}
+		// スタックに参照が残らないように、別のスレッドで作る
+		auto th = new Thread({
+			foreach (i; 0 .. 20)
+				(new L(getPath(i), autoflush: false)).info("test");
+		});
+		th.start();
+		th.join();
+		GC.collect();
+		// GCの走査は保守的なため、すべてが破棄されるとは限らない
+		assert(iota(20).any!(i => getPath(i).readText.canFind("info")));
+	}}
+}
 
 /*******************************************************************************
  * 
@@ -1045,6 +1529,28 @@ protected:
 	string currFilePath;
 	///
 	string backupDirPath;
+	
+	/***************************************************************************
+	 * 実際に記録するロガーを作る
+	 * 
+	 * 最初のファイルを開くときと、ローテーション後のファイルを開くときに呼ばれる。
+	 * `BaseLogger` の設定を変える場合にオーバーライドする。
+	 * 
+	 * 最初の呼び出しは、`RotationLogger` のコンストラクタの中で行われる。そのため、
+	 * 派生クラスのコンストラクタが `super` の後で設定するメンバー変数は使用できない。
+	 * 
+	 * Params:
+	 *      fileName     = 開くファイルの名前
+	 *      lv           = ログレベル
+	 *      createFolder = ファイルを置くフォルダーを作るかどうか
+	 * Returns:
+	 *      実際に記録するロガー
+	 */
+	BaseLogger createLogger(string fileName, LogLevel lv, CreateFolder createFolder) @safe
+	{
+		// @safeではないコンストラクタを持つBaseLoggerも受け付ける
+		return (() @trusted => new BaseLogger(fileName, lv, createFolder))();
+	}
 	
 	/***************************************************************************
 	 * ログローテート
@@ -1079,7 +1585,7 @@ protected:
 		}
 		
 		// 新しいLoggerを開く
-		logger = new BaseLogger(newFilePath, logger.logLevel);
+		logger = createLogger(newFilePath, logLevel, CreateFolder.yes);
 		currFilePath = newFilePath;
 		
 		// ハンドラ呼び出し
@@ -1100,7 +1606,8 @@ public:
 	{
 		import std.path, std.file;
 		super(lv);
-		logger = new BaseLogger(fn, lv, createFileNameFolder);
+		// 最初のファイルにも派生クラスの設定を効かせるため、オーバーライドされた関数を呼び出す
+		logger = this.createLogger(fn, lv, createFileNameFolder);
 		currFilePath = fn.absolutePath().buildNormalizedPath();
 		backupDirPath = backupDir is null ? null : backupDir.absolutePath().buildNormalizedPath();
 		if (createFileNameFolder && !backupDirPath.exists)
@@ -1219,6 +1726,57 @@ public:
 	assert(fs.dir("bkup").entries("*.log").walkLength == 1);
 	assert(fs.exists("test.log"));
 	assert(fs.exists("bkup/test-1.log"));
+}
+
+// バッファーを持つロガーでも、しきい値を超えると切り替わる
+@system unittest
+{
+	import std.file: getSize;
+	import std.meta: AliasSeq;
+	import voile.fs;
+	auto fs = createDisposableDir("ut");
+	static foreach (L; AliasSeq!(JsonLineFileLogger, CsvFileLogger, TsvFileLogger))
+	{{
+		auto logger = new SizeRotationLogger!L(fs.absolutePath(L.stringof ~ ".log"), threshold: 10);
+		scope (exit)
+			logger.logger.destroy();
+		logger.info("test");
+		assert(!fs.exists(L.stringof ~ "-1.log"));
+		logger.info("test");
+		assert(fs.exists(L.stringof ~ "-1.log"));
+		assert(!fs.exists(L.stringof ~ "-2.log"));
+		// 切り替えた後のファイルにも、すぐに書き出される
+		assert(fs.absolutePath(L.stringof ~ ".log").getSize > 0);
+	}}
+}
+
+// createLoggerのオーバーライドは、最初のファイルにも切り替えた後のファイルにも効く
+@system unittest
+{
+	import std.file: getSize;
+	import voile.fs;
+	auto fs = createDisposableDir("ut");
+	auto path = fs.absolutePath("test.jsonl");
+	LogLevel[] levels;
+	auto logger = new class(path) SizeRotationLogger!JsonLineFileLogger
+	{
+		this(string fn)
+		{
+			super(fn, LogLevel.warning, threshold: 0);
+		}
+		protected override JsonLineFileLogger createLogger(string fn, LogLevel lv, CreateFolder cf)
+		{
+			levels ~= lv;
+			return new JsonLineFileLogger(fn, lv, cf, autoflush: false);
+		}
+	};
+	scope (exit)
+		logger.logger.destroy();
+	assert(levels == [LogLevel.warning]);
+	logger.warning("test");
+	assert(levels == [LogLevel.warning, LogLevel.warning]);
+	assert(fs.exists("test-1.jsonl"));
+	assert(path.getSize == 0);
 }
 
 /*******************************************************************************
